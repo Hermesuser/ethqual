@@ -21,6 +21,8 @@ class ServerBeacon(threading.Thread):
         super().__init__(daemon=True)
         self.tcp_port = tcp_port
         self.listen_port = listen_port
+        self.bound_port: int | None = None
+        self.bind_error: OSError | None = None
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
 
@@ -34,15 +36,19 @@ class ServerBeacon(threading.Thread):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if hasattr(socket, "SO_REUSEPORT"):
+            if self.listen_port != 0 and hasattr(socket, "SO_REUSEPORT"):
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
                 except OSError:
                     pass
             sock.bind(("", self.listen_port))
+            _, bound = sock.getsockname()
+            self.bound_port = int(bound)
+            self.listen_port = self.bound_port
             sock.settimeout(0.5)
             self._ready_event.set()
-        except OSError:
+        except OSError as exc:
+            self.bind_error = exc
             self._ready_event.set()
             sock.close()
             return
@@ -62,7 +68,15 @@ class ServerBeacon(threading.Thread):
                     continue
                 except OSError:
                     break
-                if b"DISCOVER" in data:
+                try:
+                    req = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if (
+                    isinstance(req, dict)
+                    and req.get("magic") == DISCOVERY_MAGIC
+                    and req.get("cmd") == "DISCOVER"
+                ):
                     try:
                         sock.sendto(info_payload, addr)
                     except OSError:
@@ -138,4 +152,8 @@ def run_port_blink(
                 time.sleep(0.005)
             if on_pulse is not None:
                 on_pulse(False)
-            time.sleep(0.5)
+            if cancel_event is not None:
+                if cancel_event.wait(0.5):
+                    break
+            else:
+                time.sleep(0.5)

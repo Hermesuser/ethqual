@@ -17,20 +17,29 @@ def build_remediations(
     full_duplex_results: dict[str, Any] | None = None,
     udp_sweep_results: list[dict[str, Any]] | None = None,
     autotest_results: dict[str, Any] | None = None,
+    tcp_control_ok: bool = False,
 ) -> list[dict[str, str]]:
     """Genera recomendaciones accionables según los fallos o advertencias detectados."""
     remedials: list[dict[str, str]] = []
 
     if not connectivity.get("reachable"):
-        remedials.append({
-            "severity": "FALLO",
-            "issue": "Equipo servidor inalcanzable vía ICMP",
-            "cause": "Cable desconectado, IPs en distinta subred o firewall bloqueando ICMP/TCP.",
-            "action": (
-                "1) Verificar LEDs de enlace en ambas NICs. 2) Confirmar IP estática en la misma subred "
-                "(ej. 192.168.50.10 y 192.168.50.20 /24). 3) Permitir ICMP y puerto TCP 5000 en el firewall."
-            ),
-        })
+        if tcp_control_ok:
+            remedials.append({
+                "severity": "ADVERTENCIA",
+                "issue": "ICMP bloqueado o filtrado por firewall (canal TCP operativo)",
+                "cause": "El firewall del servidor o de la red bloquea solicitudes ICMP Echo (ping), pero el enlace y el canal de control TCP responden.",
+                "action": "Si se requiere monitoreo por ping, permitir ICMP Echo Request en el firewall del servidor.",
+            })
+        else:
+            remedials.append({
+                "severity": "FALLO",
+                "issue": "Equipo servidor inalcanzable vía ICMP",
+                "cause": "Cable desconectado, IPs en distinta subred o firewall bloqueando ICMP/TCP.",
+                "action": (
+                    "1) Verificar LEDs de enlace en ambas NICs. 2) Confirmar IP estática en la misma subred "
+                    "(ej. 192.168.50.10 y 192.168.50.20 /24). 3) Permitir ICMP y puerto TCP 5000 en el firewall."
+                ),
+            })
     elif float(connectivity.get("packet_loss_pct", 0.0)) > thresholds["max_packet_loss_pct"]:
         remedials.append({
             "severity": "FALLO",

@@ -32,8 +32,8 @@ Esta guía describe paso a paso cómo operar **ethqual** (GUI nativa y CLI) para
 4. **Herramientas rápidas en rack:**
    - **Blink Puerto:** Hace parpadear el LED del puerto del switch a 1 Hz durante 8 s para identificar bocas sin etiquetar.
    - **Wiggle Test:** Inicia una gráfica en tiempo real mientras mueves los conectores RJ45; emite una alerta sonora (`beep`) y marca en rojo si ocurre cualquier micro-corte.
-   - **Soak / DHCP:** Configura `Soak > 1` para pruebas de estabilidad prolongada en varias rondas, y marca `DHCP` si deseas escanear servidores DHCP duplicados en la red.
-5. Pulsa **Iniciar Diagnóstico** (o `Ctrl+Enter` / `Cmd+Enter`; puedes abortar en cualquier momento con **Cancelar** o `Esc`).
+   - **Soak / DHCP:** Configura `Soak > 1` para pruebas de estabilidad prolongada en varias rondas (en GUI el intervalo entre rondas es fijo de `10 s`; en CLI puedes ajustarlo con `--soak-interval`, por defecto `60 s`), y marca `DHCP` si deseas escanear servidores DHCP duplicados en la red.
+5. Pulsa **Iniciar Diagnóstico** (o `Ctrl+Return` / `Cmd+Return` en macOS; puedes abortar en cualquier momento con **Cancelar** o `Esc`).
 6. Al finalizar:
    - El **Stepper de 5 fases** y el **Banner de Veredicto** muestran `APROBADO`, `ADVERTENCIA` o `FALLO`.
    - El panel inferior detalla errores y **Remediales Sugeridos** (causa probable + solución).
@@ -42,7 +42,29 @@ Esta guía describe paso a paso cómo operar **ethqual** (GUI nativa y CLI) para
 
 ---
 
-## 3. Interpretación de Veredictos y Remediales
+## 3. Operación por Línea de Comandos (CLI)
+
+Si instalaste el paquete con `pip install -e ".[gui]"`, puedes usar `ethqual-server` y `ethqual-client` en lugar de `python3 server.py` y `python3 client.py`:
+
+```bash
+# 1. Equipo Servidor (escucha en TCP 5000 + Beacon UDP 5001)
+python3 server.py --port 5000
+
+# 2. Descubrir servidores activos en LAN
+python3 client.py --discover
+
+# 3. Cualificación estándar con perfil y entregables de obra
+python3 client.py --server 192.168.50.20 --project "Obra Norte" --cable-id "P1-R1-01" \
+  --profile "1000BASE-T Oficina" --report-html reporte_obra.html --labels-csv etiquetas.csv
+
+# 4. Soak Test prolongado (5 rondas cada 60 s) o Port Blink (10 s)
+python3 client.py --server 192.168.50.20 --soak-rounds 5 --soak-interval 60 --summary-md resumen.md
+python3 client.py --server 192.168.50.20 --blink 10
+```
+
+---
+
+## 4. Interpretación de Veredictos y Remediales
 
 | Veredicto | Significado | Acción Recomendada |
 | :--- | :--- | :--- |

@@ -12,7 +12,6 @@ import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from ethqual.core.autotest import run_network_autotest
@@ -34,6 +33,7 @@ from ethqual.core.protocol import (
     send_control_msg,
 )
 from ethqual.core.remediation import build_remediations
+from ethqual.core.reports import write_markdown_summary
 
 
 PRESET_PROFILES: dict[str, dict[str, Any]] = {
@@ -173,6 +173,8 @@ def _run_throughput_receiver(
     chunk_size: int,
     streams: int = 1,
     cancel_event: threading.Event | None = None,
+    duration_s: int | None = None,
+    inactivity_timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Recibe 1 o N flujos TCP paralelos (Servidor -> Cliente) hasta EOF."""
     streams = max(1, streams)
@@ -183,7 +185,13 @@ def _run_throughput_receiver(
         total = 0
         try:
             with socket.create_connection((server_ip, data_port), timeout=15.0) as sock:
-                sock.settimeout(2.0 if cancel_event is not None else 30.0)
+                sock.settimeout(2.0 if cancel_event is not None else min(30.0, inactivity_timeout_s))
+                last_activity = time.perf_counter()
+                hard_deadline = (
+                    last_activity + max(1, duration_s) + inactivity_timeout_s
+                    if duration_s is not None
+                    else None
+                )
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         break
@@ -192,9 +200,17 @@ def _run_throughput_receiver(
                     except socket.timeout:
                         if cancel_event is not None and cancel_event.is_set():
                             break
+                        now = time.perf_counter()
+                        if (now - last_activity) >= inactivity_timeout_s or (
+                            hard_deadline is not None and now >= hard_deadline
+                        ):
+                            raise TimeoutError(
+                                "Tiempo de espera agotado recibiendo flujo TCP del servidor."
+                            ) from None
                         continue
                     if not data:
                         break
+                    last_activity = time.perf_counter()
                     total += len(data)
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
@@ -247,7 +263,12 @@ def _run_full_duplex_client(
     def _rx() -> None:
         try:
             out["client_rx"] = _run_throughput_receiver(
-                server_ip, tx_port, chunk_size, streams, cancel_event=cancel_event
+                server_ip,
+                tx_port,
+                chunk_size,
+                streams,
+                cancel_event=cancel_event,
+                duration_s=duration_s,
             )
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
@@ -317,7 +338,7 @@ def _run_udp_jitter_sender(
             pkt = struct.pack(UDP_HEADER_FMT, seq_id, send_ts) + padding
             udp_sock.sendto(pkt, (server_ip, data_port))
             sent += 1
-            next_send += interval_s
+            next_send = max(next_send + interval_s, send_ts)
 
     return {
         "packets_sent": sent,
@@ -338,6 +359,7 @@ def evaluate_verdict(
     full_duplex_results: dict[str, Any] | None = None,
     udp_sweep_results: list[dict[str, Any]] | None = None,
     tcp_control_ok: bool = False,
+    autotest_results: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """Determina el veredicto global (APROBADO | ADVERTENCIA | FALLO) con reglas explícitas."""
     reasons: list[str] = []
@@ -420,77 +442,38 @@ def evaluate_verdict(
         elif phy["status"] == "DEGRADADO":
             severity = max(severity, 1)
             reasons.extend(phy["findings"])
-        elif phy["total_nic_errors_delta"] > thresholds["max_nic_error_delta"]:
+        elif (
+            phy["status"] == "ADVERTENCIA"
+            or phy["total_nic_errors_delta"] > thresholds["max_nic_error_delta"]
+            or (phy.get("rx_crc_errors_delta") or 0) > 0
+        ):
             severity = max(severity, 1)
-            reasons.extend(phy["findings"])
+            if phy["findings"]:
+                reasons.extend(phy["findings"])
+            else:
+                reasons.append(
+                    f"[{phy.get('role', 'equipo')}] Errores físicos/CRC detectados "
+                    f"(NIC={phy.get('total_nic_errors_delta', 0)}, CRC={phy.get('rx_crc_errors_delta') or 0})."
+                )
+
+    if autotest_results:
+        arp_c = autotest_results.get("arp_conflict", {})
+        if arp_c.get("conflict_detected"):
+            severity = max(severity, 2)
+            reasons.append(
+                f"Conflicto de IP detectado en {arp_c.get('target_ip')} "
+                f"(MACs: {', '.join(arp_c.get('macs', []))})."
+            )
+        dhcp_s = autotest_results.get("dhcp_scan", {})
+        if dhcp_s.get("multiple_dhcp_detected"):
+            severity = max(severity, 1)
+            reasons.append(
+                f"Múltiples servidores DHCP detectados "
+                f"({', '.join(dhcp_s.get('servers', []))})."
+            )
 
     verdict_map = {0: "APROBADO", 1: "ADVERTENCIA", 2: "FALLO"}
     return verdict_map[severity], reasons
-
-
-def write_markdown_summary(path: str, report: dict[str, Any]) -> None:
-    """Exporta un resumen legible en Markdown a partir del reporte consolidado."""
-    meta = report["metadata"]
-    tests = report["tests"]
-    conn = tests["connectivity_layer2"]
-    tp_rx = tests["throughput"]["server_rx"]
-    tp_rev = tests["throughput"].get("reverse")
-    tp_dup = tests["throughput"].get("full_duplex")
-    ber = tests["data_integrity_ber"]["server_rx"]
-    udp = tests.get("udp_jitter")
-    phy_c = report["phy_link_diagnosis"]["client"]
-    phy_s = report["phy_link_diagnosis"]["server"]
-
-    lines = [
-        f"# Reporte de Cualificación Ethernet — {report['verdict']}",
-        "",
-        f"- **Fecha (UTC):** {meta['timestamp_utc']}",
-        f"- **Cliente:** {meta['client']['hostname']} (`{meta['client']['ip']}` / `{meta['client']['interface']}`)",
-        f"- **Servidor:** {meta['server']['hostname']} (`{meta['server']['ip']}` / `{meta['server']['interface']}`)",
-        "",
-        "## Resultados",
-        "| Prueba | Métrica | Valor |",
-        "| :--- | :--- | :--- |",
-        f"| Conectividad ICMP | Pérdida / RTT medio | {conn['packet_loss_pct']}% / {conn['rtt_avg_ms']} ms |",
-        f"| Capa 2 (ARP) | MAC resuelta | `{conn['arp_mac'] or 'N/A'}` |",
-        f"| Throughput TCP (C→S) | Ancho de banda RX ({tp_rx.get('streams', 1)} flujos) | {tp_rx.get('throughput_mbps')} Mbps |",
-    ]
-    if tp_rev:
-        lines.append(
-            f"| Throughput TCP (S→C) | Ancho de banda RX ({tp_rev['client_rx'].get('streams', 1)} flujos) | {tp_rev['client_rx'].get('throughput_mbps')} Mbps |"
-        )
-    if tp_dup:
-        lines.append(
-            f"| Full-Duplex Simultáneo | C→S RX / S→C RX | {tp_dup['server_rx'].get('throughput_mbps')} / {tp_dup['client_rx'].get('throughput_mbps')} Mbps |"
-        )
-    lines.append(
-        f"| Integridad (BER App) | Bloques corruptos / BER | {ber.get('corrupted_blocks')} / {ber.get('application_ber')} |"
-    )
-    if udp:
-        urx = udp["server_rx"]
-        lines.append(
-            f"| UDP Jitter | Pérdida / Jitter | {urx.get('loss_pct')}% / {urx.get('jitter_ms')} ms |"
-        )
-    if tests.get("udp_sweep"):
-        worst = max(tests["udp_sweep"], key=lambda x: float(x["server_rx"].get("loss_pct", 0.0)))
-        lines.append(
-            f"| Barrido UDP (RFC 2544) | Peor pérdida / Jitter | {worst['server_rx'].get('loss_pct')}% ({worst['packet_size_bytes']}B@{worst['pps_target']}pps) / {worst['server_rx'].get('jitter_ms')} ms |"
-        )
-    lines.extend([
-        f"| Enlace PHY Cliente | Velocidad / Dúplex / Estado | {phy_c['link_info'].get('speed_mbps')} Mbps / {phy_c['link_info'].get('duplex')} / {phy_c['status']} |",
-        f"| Enlace PHY Servidor | Velocidad / Dúplex / Estado | {phy_s['link_info'].get('speed_mbps')} Mbps / {phy_s['link_info'].get('duplex')} / {phy_s['status']} |",
-    ])
-    if report["verdict_reasons"]:
-        lines.extend(["", "## Motivos del Veredicto"])
-        lines.extend(f"- {r}" for r in report["verdict_reasons"])
-    if report.get("remediations"):
-        lines.extend(["", "## Acciones Correctivas / Remediales"])
-        for rem in report["remediations"]:
-            lines.append(
-                f"- **[{rem['severity']}] {rem['issue']}** — *Causa:* {rem['cause']} → *Acción:* {rem['action']}"
-            )
-
-    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _recv_ok_or_raise(sock: socket.socket) -> dict[str, Any]:
@@ -536,9 +519,15 @@ def run_diagnostic(
     ping_res = run_ping(cfg.server_ip)
     arp_mac = get_arp_mac(cfg.server_ip)
 
+    ctrl_timeout = max(
+        60.0,
+        float(cfg.duration_s) + 30.0,
+        float(cfg.udp_duration_s) + 30.0,
+        float(cfg.udp_sweep_duration_s) + 30.0,
+    )
     notify(25, f"[2/5] Conectando al canal de control {cfg.server_ip}:{cfg.port}...")
     with socket.create_connection((cfg.server_ip, cfg.port), timeout=15.0) as ctrl:
-        ctrl.settimeout(60.0)
+        ctrl.settimeout(ctrl_timeout)
         local_ip = ctrl.getsockname()[0]
         local_iface = cfg.iface or detect_interface_by_ip(local_ip)
         local_link = get_link_info(local_iface).to_dict()
@@ -555,6 +544,7 @@ def run_diagnostic(
             ctrl,
             {
                 "cmd": "START_THROUGHPUT",
+                "duration_s": cfg.duration_s,
                 "chunk_size": cfg.chunk_size,
                 "streams": streams,
             },
@@ -588,6 +578,7 @@ def run_diagnostic(
                 cfg.chunk_size,
                 streams,
                 cancel_event=cancel_event,
+                duration_s=cfg.duration_s,
             )
             check_cancelled()
 
@@ -628,6 +619,7 @@ def run_diagnostic(
         check_cancelled()
 
         client_udp: dict[str, Any] | None = None
+        udp_rx_metrics: dict[str, Any] | None = None
         if cfg.udp_jitter:
             expected_pkts = max(1, cfg.udp_duration_s * cfg.udp_pps)
             notify(88, f"[4b/5] UDP Jitter ({cfg.udp_duration_s} s @ {cfg.udp_pps} pps)...")
@@ -648,6 +640,8 @@ def run_diagnostic(
                 cancel_event=cancel_event,
             )
             check_cancelled()
+            send_control_msg(ctrl, {"cmd": "GET_RESULTS"})
+            udp_rx_metrics = _recv_ok_or_raise(ctrl)["results"].get("udp_jitter")
 
         udp_sweep_entries: list[dict[str, Any]] | None = None
         if cfg.udp_sweep:
@@ -714,7 +708,8 @@ def run_diagnostic(
         float(client_tp_rev["throughput_mbps"]) if client_tp_rev is not None else None
     )
     ber_metrics = server_results.get("ber", {})
-    udp_rx_metrics = server_results.get("udp_jitter") if client_udp is not None else None
+    if udp_rx_metrics is None and client_udp is not None:
+        udp_rx_metrics = server_results.get("udp_jitter")
     srv_dup = server_results.get("throughput_duplex")
     fd_combined = (
         {
@@ -736,6 +731,7 @@ def run_diagnostic(
         full_duplex_results=fd_combined,
         udp_sweep_results=udp_sweep_entries,
         tcp_control_ok=True,
+        autotest_results=autotest_res,
     )
     remediations = build_remediations(
         ping_res,
@@ -749,6 +745,7 @@ def run_diagnostic(
         full_duplex_results=fd_combined,
         udp_sweep_results=udp_sweep_entries,
         autotest_results=autotest_res,
+        tcp_control_ok=True,
     )
 
     notify(100, f"Diagnóstico finalizado — Veredicto: {verdict}")
@@ -870,9 +867,29 @@ def run_soak_test(
     verdicts = [r["verdict"] for r in round_reports]
     overall = "FALLO" if "FALLO" in verdicts else ("ADVERTENCIA" if "ADVERTENCIA" in verdicts else "APROBADO")
 
+    agg_reasons: list[str] = []
+    seen_reasons: set[str] = set()
+    agg_remediations: list[dict[str, str]] = []
+    seen_rems: set[tuple[str, str]] = set()
+    for r_idx, rep in enumerate(round_reports, start=1):
+        if rep.get("verdict") != "APROBADO":
+            for reason in rep.get("verdict_reasons") or []:
+                if reason not in seen_reasons:
+                    seen_reasons.add(reason)
+                    agg_reasons.append(f"[Ronda {r_idx}] {reason}")
+            for rem in rep.get("remediations") or []:
+                key = (str(rem.get("severity", "")), str(rem.get("issue", "")))
+                if key not in seen_rems:
+                    seen_rems.add(key)
+                    agg_remediations.append(rem)
+
     # Devuelve el último reporte enriquecido con el resumen de tendencia del Soak Test
     final_report = dict(round_reports[-1])
     final_report["verdict"] = overall
+    if agg_reasons:
+        final_report["verdict_reasons"] = agg_reasons
+    if agg_remediations:
+        final_report["remediations"] = agg_remediations
     final_report["soak_summary"] = {
         "rounds_completed": len(round_reports),
         "interval_s": interval_s,

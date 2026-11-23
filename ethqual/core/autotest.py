@@ -11,7 +11,12 @@ import time
 from typing import Any
 
 from ethqual.core.lldp import get_lldp_neighbor
-from ethqual.core.metrics import no_window_kwargs, run_ping
+from ethqual.core.metrics import (
+    is_safe_interface_name,
+    no_window_kwargs,
+    run_ping,
+    validate_ip_address,
+)
 
 
 def get_default_gateway() -> str | None:
@@ -93,7 +98,7 @@ def run_ethtool_cable_test(iface: str | None) -> dict[str, Any]:
             "reason": f"No soportado en {platform.system()} (solo Linux kernel 5.6+ con PHY compatible).",
             "pairs": {},
         }
-    if not iface or iface == "lo":
+    if not iface or iface == "lo" or not is_safe_interface_name(iface):
         return {"supported": False, "reason": "Interfaz no válida o loopback.", "pairs": {}}
 
     ethtool_bin = shutil.which("ethtool")
@@ -137,23 +142,25 @@ def run_ethtool_cable_test(iface: str | None) -> dict[str, Any]:
 
 def check_ip_conflict_arp(target_ip: str | None) -> dict[str, Any]:
     """Verifica en la tabla ARP/Neighbor si múltiples MACs responden a la misma IP."""
-    if not target_ip:
+    safe_ip = validate_ip_address(target_ip)
+    if not safe_ip:
         return {"checked": False, "conflict_detected": False, "macs": []}
 
     system = platform.system()
     if system == "Windows":
-        cmd = ["arp", "-a", target_ip]
+        cmd = ["arp", "-a", safe_ip]
     elif system == "Darwin":
-        cmd = ["arp", "-n", target_ip]
+        cmd = ["arp", "-n", safe_ip]
     else:
-        cmd = ["ip", "neigh", "show", target_ip]
+        cmd = ["ip", "neigh", "show", safe_ip]
 
+    ip_re = re.compile(rf"(?<![\d.]){re.escape(safe_ip)}(?![\d.])")
     mac_re = re.compile(r"([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})")
     macs: set[str] = set()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, check=False, **no_window_kwargs())
         for line in proc.stdout.splitlines():
-            if target_ip in line:
+            if ip_re.search(line):
                 m = mac_re.search(line)
                 if m:
                     macs.add(m.group(1).lower().replace("-", ":"))
@@ -162,16 +169,43 @@ def check_ip_conflict_arp(target_ip: str | None) -> dict[str, Any]:
 
     return {
         "checked": True,
-        "target_ip": target_ip,
+        "target_ip": safe_ip,
         "macs": sorted(macs),
         "conflict_detected": len(macs) > 1,
     }
 
 
+def _parse_dhcp_offer(data: bytes, xid: bytes) -> tuple[bool, str | None]:
+    """Valida BOOTREPLY + magic cookie + opción 53 (DHCPOFFER) y extrae opción 54."""
+    if len(data) < 240 or data[0] != 2 or data[4:8] != xid or data[236:240] != b"\x63\x82\x53\x63":
+        return False, None
+    msg_type: int | None = None
+    server_id: str | None = None
+    idx = 240
+    while idx < len(data):
+        opt = data[idx]
+        if opt == 0xFF:
+            break
+        if opt == 0x00:
+            idx += 1
+            continue
+        if idx + 1 >= len(data):
+            break
+        opt_len = data[idx + 1]
+        opt_val = data[idx + 2 : idx + 2 + opt_len]
+        if len(opt_val) < opt_len:
+            break
+        if opt == 53 and opt_len == 1:
+            msg_type = opt_val[0]
+        elif opt == 54 and opt_len == 4:
+            server_id = socket.inet_ntoa(opt_val)
+        idx += 2 + opt_len
+    return msg_type == 2, server_id
+
+
 def detect_dhcp_servers(timeout_s: float = 1.5) -> dict[str, Any]:
     """Envía sonda DHCPDISCOVER (si el SO permite puerto 68) para detectar doble DHCP."""
     import os
-    import struct
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -189,7 +223,9 @@ def detect_dhcp_servers(timeout_s: float = 1.5) -> dict[str, Any]:
         }
 
     xid = os.urandom(4)
-    mac_bytes = os.urandom(6)
+    raw_mac = bytearray(os.urandom(6))
+    raw_mac[0] = (raw_mac[0] & 0xFE) | 0x02
+    mac_bytes = bytes(raw_mac)
     # Paquete BOOTP/DHCPDISCOVER mínimo (244 bytes)
     discover = (
         b"\x01\x01\x06\x00"
@@ -212,8 +248,9 @@ def detect_dhcp_servers(timeout_s: float = 1.5) -> dict[str, Any]:
                 data, addr = sock.recvfrom(1024)
             except socket.timeout:
                 continue
-            if len(data) >= 240 and data[4:8] == xid:
-                servers.add(addr[0])
+            is_offer, server_id = _parse_dhcp_offer(data, xid)
+            if is_offer:
+                servers.add(server_id or addr[0])
     except OSError:
         pass
     finally:

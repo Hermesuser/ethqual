@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 import platform
 import socket
@@ -60,8 +61,30 @@ def _open_ephemeral_udp_socket(bind_ip: str) -> tuple[socket.socket, int]:
     return udp_sock, int(port)
 
 
+def _accept_from_peer(
+    data_sock: socket.socket,
+    expected_peer_ip: str | None,
+    timeout_s: float = 15.0,
+) -> socket.socket:
+    """Acepta una conexión TCP validando opcionalmente la IP del cliente de control."""
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise socket.timeout("Tiempo agotado esperando conexión del cliente autorizado.")
+        data_sock.settimeout(remaining)
+        conn, addr = data_sock.accept()
+        if expected_peer_ip is not None and addr[0] != expected_peer_ip:
+            conn.close()
+            continue
+        return conn
+
+
 def _run_throughput_receiver(
-    data_sock: socket.socket, chunk_size: int, streams: int = 1
+    data_sock: socket.socket,
+    chunk_size: int,
+    streams: int = 1,
+    expected_peer_ip: str | None = None,
 ) -> dict[str, Any]:
     """Recibe 1 o N flujos TCP paralelos hasta EOF y calcula el throughput agregado."""
     streams = _clamp_streams(streams)
@@ -69,7 +92,7 @@ def _run_throughput_receiver(
     conns: list[socket.socket] = []
     byte_counts: list[int] = [0] * streams
     errors: list[Exception] = []
-    workers_started = False
+    started_count = 0
 
     def _worker(idx: int, conn: socket.socket) -> None:
         total = 0
@@ -87,25 +110,24 @@ def _run_throughput_receiver(
 
     try:
         for _ in range(streams):
-            conn, _ = data_sock.accept()
+            conn = _accept_from_peer(data_sock, expected_peer_ip)
             conns.append(conn)
         start = time.perf_counter()
         threads = [
             threading.Thread(target=_worker, args=(i, c), daemon=True)
             for i, c in enumerate(conns)
         ]
-        workers_started = True
         for t in threads:
             t.start()
+            started_count += 1
         for t in threads:
             t.join()
         if errors:
             raise errors[0]
         elapsed = max(1e-6, time.perf_counter() - start)
     finally:
-        if not workers_started:
-            for c in conns:
-                c.close()
+        for c in conns[started_count:]:
+            c.close()
         data_sock.close()
 
     total_bytes = sum(byte_counts)
@@ -119,7 +141,11 @@ def _run_throughput_receiver(
 
 
 def _run_throughput_sender(
-    data_sock: socket.socket, duration_s: int, chunk_size: int, streams: int = 1
+    data_sock: socket.socket,
+    duration_s: int,
+    chunk_size: int,
+    streams: int = 1,
+    expected_peer_ip: str | None = None,
 ) -> dict[str, Any]:
     """Envía 1 o N flujos TCP paralelos hacia el cliente durante `duration_s` segundos."""
     streams = _clamp_streams(streams)
@@ -128,7 +154,7 @@ def _run_throughput_sender(
     conns: list[socket.socket] = []
     byte_counts: list[int] = [0] * streams
     errors: list[Exception] = []
-    workers_started = False
+    started_count = 0
 
     def _worker(idx: int, conn: socket.socket, deadline: float) -> None:
         sent = 0
@@ -144,7 +170,7 @@ def _run_throughput_sender(
 
     try:
         for _ in range(streams):
-            conn, _ = data_sock.accept()
+            conn = _accept_from_peer(data_sock, expected_peer_ip)
             conns.append(conn)
         start = time.perf_counter()
         deadline = start + duration_s
@@ -152,18 +178,17 @@ def _run_throughput_sender(
             threading.Thread(target=_worker, args=(i, c, deadline), daemon=True)
             for i, c in enumerate(conns)
         ]
-        workers_started = True
         for t in threads:
             t.start()
+            started_count += 1
         for t in threads:
             t.join()
         if errors:
             raise errors[0]
         elapsed = max(1e-6, time.perf_counter() - start)
     finally:
-        if not workers_started:
-            for c in conns:
-                c.close()
+        for c in conns[started_count:]:
+            c.close()
         data_sock.close()
 
     total_bytes = sum(byte_counts)
@@ -182,6 +207,7 @@ def _run_full_duplex_server(
     duration_s: int,
     chunk_size: int,
     streams: int,
+    expected_peer_ip: str | None = None,
 ) -> dict[str, Any]:
     """Ejecuta recepción y transmisión TCP simultáneas (Full-Duplex real)."""
     results: dict[str, Any] = {}
@@ -189,13 +215,17 @@ def _run_full_duplex_server(
 
     def _rx() -> None:
         try:
-            results["server_rx"] = _run_throughput_receiver(rx_sock, chunk_size, streams)
+            results["server_rx"] = _run_throughput_receiver(
+                rx_sock, chunk_size, streams, expected_peer_ip=expected_peer_ip
+            )
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
     def _tx() -> None:
         try:
-            results["server_tx"] = _run_throughput_sender(tx_sock, duration_s, chunk_size, streams)
+            results["server_tx"] = _run_throughput_sender(
+                tx_sock, duration_s, chunk_size, streams, expected_peer_ip=expected_peer_ip
+            )
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -210,7 +240,9 @@ def _run_full_duplex_server(
     return results
 
 
-def _run_ber_receiver(data_sock: socket.socket) -> dict[str, Any]:
+def _run_ber_receiver(
+    data_sock: socket.socket, expected_peer_ip: str | None = None
+) -> dict[str, Any]:
     """Recibe bloques con cabecera fija, valida CRC32 y cuantifica errores de bit."""
     blocks_received = 0
     corrupted_blocks = 0
@@ -218,7 +250,7 @@ def _run_ber_receiver(data_sock: socket.socket) -> dict[str, Any]:
     bit_errors = 0
 
     try:
-        conn, _ = data_sock.accept()
+        conn = _accept_from_peer(data_sock, expected_peer_ip)
         with conn:
             conn.settimeout(30.0)
             while True:
@@ -252,33 +284,46 @@ def _run_ber_receiver(data_sock: socket.socket) -> dict[str, Any]:
 
 
 def _run_udp_jitter_receiver(
-    udp_sock: socket.socket, duration_s: int, expected_packets: int
+    udp_sock: socket.socket,
+    duration_s: int,
+    expected_packets: int,
+    expected_peer_ip: str | None = None,
 ) -> dict[str, Any]:
-    """Recibe datagramas UDP y calcula pérdida, desorden y jitter RFC 3550 (ms)."""
+    """Recibe datagramas UDP y calcula pérdida, desorden, duplicados y jitter RFC 3550 (ms)."""
     received = 0
+    duplicates = 0
     out_of_order = 0
     last_seq = -1
+    seen_seqs: set[int] = set()
     prev_send_ts: float | None = None
     prev_recv_ts: float | None = None
     jitter_s = 0.0
     deadline = time.perf_counter() + duration_s + 2.0
 
     try:
-        while time.perf_counter() < deadline:
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            udp_sock.settimeout(min(0.8 if received > 0 else 5.0, remaining))
             try:
-                data, _ = udp_sock.recvfrom(4096)
+                data, addr = udp_sock.recvfrom(65535)
             except socket.timeout:
                 if received > 0:
                     break
+                continue
+            if expected_peer_ip is not None and addr[0] != expected_peer_ip:
                 continue
             recv_ts = time.perf_counter()
             if len(data) < UDP_HEADER_SIZE:
                 continue
             seq_id, send_ts = struct.unpack(UDP_HEADER_FMT, data[:UDP_HEADER_SIZE])
+            if seq_id in seen_seqs:
+                duplicates += 1
+                continue
+            seen_seqs.add(seq_id)
             received += 1
-            if received == 1:
-                udp_sock.settimeout(0.8)
-            if seq_id <= last_seq:
+            if seq_id < last_seq:
                 out_of_order += 1
             else:
                 last_seq = seq_id
@@ -300,11 +345,16 @@ def _run_udp_jitter_receiver(
         "lost_packets": lost,
         "loss_pct": loss_pct,
         "out_of_order": out_of_order,
+        "duplicate_packets": duplicates,
         "jitter_ms": round(jitter_s * 1000.0, 4),
     }
 
 
-def _run_wiggle_echo(udp_sock: socket.socket, max_duration_s: int = 120) -> dict[str, Any]:
+def _run_wiggle_echo(
+    udp_sock: socket.socket,
+    max_duration_s: int = 120,
+    expected_peer_ip: str | None = None,
+) -> dict[str, Any]:
     """Eco UDP de baja latencia para Wiggle Test en vivo hasta inactividad de 2.5s."""
     echoed = 0
     udp_sock.settimeout(2.5)
@@ -316,6 +366,8 @@ def _run_wiggle_echo(udp_sock: socket.socket, max_duration_s: int = 120) -> dict
             except socket.timeout:
                 if echoed > 0:
                     break
+                continue
+            if expected_peer_ip is not None and addr[0] != expected_peer_ip:
                 continue
             if data == b"WIGGLE_STOP":
                 break
@@ -332,6 +384,10 @@ def _run_wiggle_echo(udp_sock: socket.socket, max_duration_s: int = 120) -> dict
 def handle_client_session(ctrl_conn: socket.socket, forced_iface: str | None) -> None:
     """Atiende la secuencia de comandos de control de una sesión de diagnóstico."""
     local_ip = ctrl_conn.getsockname()[0]
+    try:
+        peer_ip: str | None = ctrl_conn.getpeername()[0]
+    except OSError:
+        peer_ip = None
     iface = forced_iface or detect_interface_by_ip(local_ip)
     session_metrics: dict[str, Any] = {}
 
@@ -357,57 +413,82 @@ def handle_client_session(ctrl_conn: socket.socket, forced_iface: str | None) ->
                     },
                 )
             elif cmd == "SNAPSHOT_NIC":
-                label = str(msg.get("label", "unknown"))
+                label = str(msg.get("label", ""))
+                if label not in {"before", "after"}:
+                    raise ValueError("Etiqueta de snapshot inválida; se esperaba 'before' o 'after'.")
                 snap = get_nic_snapshot(iface).to_dict()
                 session_metrics[f"nic_{label}"] = snap
                 send_control_msg(ctrl_conn, {"status": "OK", "snapshot": snap})
             elif cmd == "START_THROUGHPUT":
+                duration_s = max(1, min(600, int(msg.get("duration_s", 10))))
+                ctrl_conn.settimeout(max(60.0, float(duration_s) + 30.0))
                 chunk_size = _clamp_chunk_size(msg.get("chunk_size", 65536))
                 streams = _clamp_streams(msg.get("streams", 1))
                 data_sock, data_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
-                send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
-                session_metrics["throughput"] = _run_throughput_receiver(
-                    data_sock, chunk_size, streams
-                )
+                with data_sock:
+                    send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
+                    session_metrics["throughput"] = _run_throughput_receiver(
+                        data_sock, chunk_size, streams, expected_peer_ip=peer_ip
+                    )
             elif cmd == "START_THROUGHPUT_REVERSE":
                 duration_s = max(1, min(600, int(msg.get("duration_s", 10))))
+                ctrl_conn.settimeout(max(60.0, float(duration_s) + 30.0))
                 chunk_size = _clamp_chunk_size(msg.get("chunk_size", 65536))
                 streams = _clamp_streams(msg.get("streams", 1))
                 data_sock, data_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
-                send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
-                session_metrics["throughput_reverse"] = _run_throughput_sender(
-                    data_sock, duration_s, chunk_size, streams
-                )
+                with data_sock:
+                    send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
+                    session_metrics["throughput_reverse"] = _run_throughput_sender(
+                        data_sock, duration_s, chunk_size, streams, expected_peer_ip=peer_ip
+                    )
             elif cmd == "START_THROUGHPUT_DUPLEX":
                 duration_s = max(1, min(600, int(msg.get("duration_s", 10))))
+                ctrl_conn.settimeout(max(60.0, float(duration_s) + 30.0))
                 chunk_size = _clamp_chunk_size(msg.get("chunk_size", 65536))
                 streams = _clamp_streams(msg.get("streams", 1))
-                rx_sock, rx_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
-                tx_sock, tx_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
-                send_control_msg(
-                    ctrl_conn,
-                    {"status": "READY", "rx_port": rx_port, "tx_port": tx_port},
-                )
-                session_metrics["throughput_duplex"] = _run_full_duplex_server(
-                    rx_sock, tx_sock, duration_s, chunk_size, streams
-                )
+                with ExitStack() as stack:
+                    rx_sock, rx_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
+                    stack.enter_context(rx_sock)
+                    tx_sock, tx_port = _open_ephemeral_data_socket(local_ip, backlog=streams)
+                    stack.enter_context(tx_sock)
+                    send_control_msg(
+                        ctrl_conn,
+                        {"status": "READY", "rx_port": rx_port, "tx_port": tx_port},
+                    )
+                    session_metrics["throughput_duplex"] = _run_full_duplex_server(
+                        rx_sock,
+                        tx_sock,
+                        duration_s,
+                        chunk_size,
+                        streams,
+                        expected_peer_ip=peer_ip,
+                    )
             elif cmd == "START_BER":
                 data_sock, data_port = _open_ephemeral_data_socket(local_ip)
-                send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
-                session_metrics["ber"] = _run_ber_receiver(data_sock)
+                with data_sock:
+                    send_control_msg(ctrl_conn, {"status": "READY", "data_port": data_port})
+                    session_metrics["ber"] = _run_ber_receiver(
+                        data_sock, expected_peer_ip=peer_ip
+                    )
             elif cmd == "START_UDP_JITTER":
                 duration_s = max(1, min(300, int(msg.get("duration_s", 3))))
+                ctrl_conn.settimeout(max(60.0, float(duration_s) + 30.0))
                 expected_packets = max(1, min(2_000_000, int(msg.get("expected_packets", 600))))
                 udp_sock, udp_port = _open_ephemeral_udp_socket(local_ip)
-                send_control_msg(ctrl_conn, {"status": "READY", "data_port": udp_port})
-                session_metrics["udp_jitter"] = _run_udp_jitter_receiver(
-                    udp_sock, duration_s, expected_packets
-                )
+                with udp_sock:
+                    send_control_msg(ctrl_conn, {"status": "READY", "data_port": udp_port})
+                    session_metrics["udp_jitter"] = _run_udp_jitter_receiver(
+                        udp_sock, duration_s, expected_packets, expected_peer_ip=peer_ip
+                    )
             elif cmd == "START_WIGGLE":
-                max_dur = int(msg.get("max_duration_s", 120))
+                max_dur = max(5, min(300, int(msg.get("max_duration_s", 120))))
+                ctrl_conn.settimeout(max(60.0, float(max_dur) + 30.0))
                 udp_sock, udp_port = _open_ephemeral_udp_socket(local_ip)
-                send_control_msg(ctrl_conn, {"status": "READY", "data_port": udp_port})
-                session_metrics["wiggle"] = _run_wiggle_echo(udp_sock, max_dur)
+                with udp_sock:
+                    send_control_msg(ctrl_conn, {"status": "READY", "data_port": udp_port})
+                    session_metrics["wiggle"] = _run_wiggle_echo(
+                        udp_sock, max_dur, expected_peer_ip=peer_ip
+                    )
             elif cmd == "GET_RESULTS":
                 send_control_msg(ctrl_conn, {"status": "OK", "results": session_metrics})
             elif cmd == "BYE":
@@ -417,7 +498,7 @@ def handle_client_session(ctrl_conn: socket.socket, forced_iface: str | None) ->
                 send_control_msg(
                     ctrl_conn, {"status": "ERROR", "error": f"Comando desconocido: {cmd}"}
                 )
-        except (OSError, ProtocolError, ValueError) as exc:
+        except (OSError, ProtocolError, TypeError, ValueError) as exc:
             try:
                 send_control_msg(ctrl_conn, {"status": "ERROR", "error": str(exc)})
             except OSError:

@@ -8,28 +8,23 @@ import platform
 import re
 import socket
 import sys
-import threading
 import traceback
 from pathlib import Path
 from typing import Any
 
 import psutil
-from PySide6.QtCore import QPoint, QRect, QSize, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtCore import QThread
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
-    QLayout,
-    QLayoutItem,
     QLineEdit,
     QMainWindow,
     QMessageBox,
@@ -40,646 +35,54 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from ethqual.core.discovery import ServerBeacon, discover_servers, run_port_blink
-from ethqual.core.engine import (
-    PRESET_PROFILES,
-    DiagnosticConfig,
-    run_diagnostic,
-    run_soak_test,
-    write_markdown_summary,
-)
-from ethqual.core.protocol import recv_control_msg, send_control_msg
+from ethqual import __version__
+from ethqual.core.engine import PRESET_PROFILES, DiagnosticConfig, write_markdown_summary
 from ethqual.core.reports import write_html_report, write_labels_csv, write_labels_html
-from ethqual.core.server_engine import handle_client_session
-
-APP_STYLESHEET = """
-QMainWindow, QWidget {
-    background-color: #0F1115;
-    color: #E6EAF2;
-    font-family: -apple-system, "Segoe UI Variable", "Segoe UI", "Inter", "Noto Sans", sans-serif;
-    font-size: 13px;
-}
-QFrame#Card {
-    background-color: #161920;
-    border: 1px solid #252A34;
-    border-radius: 12px;
-}
-QFrame#VerdictNeutral {
-    background-color: #161920;
-    border: 1px solid #252A34;
-    border-radius: 12px;
-}
-QFrame#VerdictPass {
-    background-color: #0E231C;
-    border: 1px solid #10B981;
-    border-radius: 12px;
-}
-QFrame#VerdictWarn {
-    background-color: #251D0F;
-    border: 1px solid #F59E0B;
-    border-radius: 12px;
-}
-QFrame#VerdictFail {
-    background-color: #261215;
-    border: 1px solid #EF4444;
-    border-radius: 12px;
-}
-QLabel#Title {
-    font-size: 18px;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-QLabel#Subtitle {
-    font-size: 12px;
-    color: #8B95A7;
-}
-QLabel#CardTitle {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.6px;
-    color: #8B95A7;
-}
-QLabel#KpiValue {
-    font-size: 22px;
-    font-weight: 700;
-    color: #F8FAFC;
-}
-QLabel#KpiSub {
-    font-size: 12px;
-    color: #9AA4B5;
-}
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
-    background-color: #0F1115;
-    border: 1px solid #2A303C;
-    border-radius: 8px;
-    padding: 7px 10px;
-    color: #F1F5F9;
-    selection-background-color: #3B82F6;
-}
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-    border: 1px solid #3B82F6;
-}
-QPushButton {
-    background-color: #1F242E;
-    border: 1px solid #2E3543;
-    border-radius: 8px;
-    padding: 8px 14px;
-    font-weight: 600;
-    color: #E2E8F0;
-}
-QPushButton:hover {
-    background-color: #272E3B;
-}
-QPushButton:disabled {
-    color: #5C6577;
-    background-color: #14171D;
-    border-color: #1E222B;
-}
-QPushButton#PrimaryBtn {
-    background-color: #2563EB;
-    border: 1px solid #3B82F6;
-    color: #FFFFFF;
-}
-QPushButton#PrimaryBtn:hover {
-    background-color: #1D4ED8;
-}
-QPushButton#PrimaryBtn:disabled {
-    background-color: #1E3A8A;
-    border-color: #1E3A8A;
-    color: #93C5FD;
-}
-QPushButton#DangerBtn {
-    background-color: #991B1B;
-    border: 1px solid #EF4444;
-    color: #FFFFFF;
-}
-QPushButton#DangerBtn:hover {
-    background-color: #7F1D1D;
-}
-QPushButton#SegBtn {
-    background-color: transparent;
-    border: none;
-    border-radius: 7px;
-    padding: 6px 14px;
-    color: #8B95A7;
-    font-weight: 600;
-}
-QPushButton#SegBtn:checked {
-    background-color: #252A34;
-    color: #F8FAFC;
-}
-QFrame#SegContainer {
-    background-color: #161920;
-    border: 1px solid #252A34;
-    border-radius: 9px;
-    padding: 2px;
-}
-QProgressBar {
-    background-color: #161920;
-    border: none;
-    border-radius: 3px;
-    height: 6px;
-    text-align: center;
-}
-QProgressBar::chunk {
-    background-color: #3B82F6;
-    border-radius: 3px;
-}
-QPlainTextEdit, QTextBrowser {
-    background-color: #0B0D10;
-    border: 1px solid #252A34;
-    border-radius: 8px;
-    padding: 8px;
-    font-family: "SF Mono", "Cascadia Code", "JetBrains Mono", monospace;
-    font-size: 12px;
-    color: #CBD5E1;
-}
-QTextBrowser#GuideBrowser {
-    font-family: -apple-system, "Segoe UI Variable", "Segoe UI", "Inter", sans-serif;
-    font-size: 13px;
-    padding: 16px;
-}
-QLabel#StepPill {
-    background-color: #161920;
-    border: 1px solid #252A34;
-    border-radius: 6px;
-    padding: 4px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #64748B;
-}
-QLabel#StepPill[state="active"] {
-    background-color: #1E3A8A;
-    border-color: #3B82F6;
-    color: #EFF6FF;
-}
-QLabel#StepPill[state="done"] {
-    background-color: #064E3B;
-    border-color: #10B981;
-    color: #D1FAE5;
-}
-QLabel#StepPill[state="error"] {
-    background-color: #7F1D1D;
-    border-color: #EF4444;
-    color: #FEE2E2;
-}
-QCheckBox {
-    spacing: 6px;
-    color: #CBD5E1;
-}
-QScrollArea {
-    background-color: transparent;
-    border: none;
-}
-QScrollBar:vertical {
-    background: #0F1115;
-    width: 8px;
-    margin: 0;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical {
-    background: #2A303C;
-    min-height: 24px;
-    border-radius: 4px;
-}
-QScrollBar::handle:vertical:hover {
-    background: #3B4455;
-}
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-    height: 0px;
-}
-QScrollBar:horizontal {
-    background: #0F1115;
-    height: 8px;
-    margin: 0;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal {
-    background: #2A303C;
-    min-width: 24px;
-    border-radius: 4px;
-}
-QScrollBar::handle:horizontal:hover {
-    background: #3B4455;
-}
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
-    width: 0px;
-}
-QTableWidget {
-    background-color: #0B0D10;
-    border: 1px solid #252A34;
-    border-radius: 8px;
-    gridline-color: #1F242E;
-    color: #E2E8F0;
-    selection-background-color: #1E3A8A;
-    selection-color: #F8FAFC;
-}
-QHeaderView::section {
-    background-color: #161920;
-    color: #94A3B8;
-    border: none;
-    border-bottom: 1px solid #252A34;
-    padding: 6px 8px;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-}
-QTableCornerButton::section {
-    background-color: #161920;
-    border: none;
-}
-"""
-
-
-class DiagnosticWorker(QThread):
-    """Hilo en segundo plano para ejecutar la batería de pruebas sin bloquear la UI."""
-
-    progress = Signal(int, str)
-    finished_report = Signal(dict)
-    failed = Signal(str)
-
-    def __init__(self, cfg: DiagnosticConfig, soak_rounds: int = 1, soak_interval_s: int = 10) -> None:
-        super().__init__()
-        self.cfg = cfg
-        self.soak_rounds = soak_rounds
-        self.soak_interval_s = soak_interval_s
-        self.cancel_event = threading.Event()
-
-    def request_cancel(self) -> None:
-        self.cancel_event.set()
-
-    def run(self) -> None:
-        try:
-            if self.soak_rounds > 1:
-                report = run_soak_test(
-                    self.cfg,
-                    rounds=self.soak_rounds,
-                    interval_s=self.soak_interval_s,
-                    on_progress=lambda pct, msg: self.progress.emit(pct, msg),
-                    cancel_event=self.cancel_event,
-                )
-            else:
-                report = run_diagnostic(
-                    self.cfg,
-                    on_progress=lambda pct, msg: self.progress.emit(pct, msg),
-                    cancel_event=self.cancel_event,
-                )
-            self.finished_report.emit(report)
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
-
-
-class ServerWorker(QThread):
-    """Hilo pasivo del servidor con parada limpia por timeout."""
-
-    log_line = Signal(str)
-    stopped = Signal()
-    failed = Signal(str)
-
-    def __init__(self, host: str, port: int, iface: str | None) -> None:
-        super().__init__()
-        self.host = host
-        self.port = port
-        self.iface = iface
-        self._stop_requested = False
-
-    def request_stop(self) -> None:
-        self._stop_requested = True
-
-    def run(self) -> None:
-        beacon = ServerBeacon(tcp_port=self.port)
-        beacon.start()
-        session_sem = threading.Semaphore(4)
-
-        def _serve(conn: socket.socket, addr: tuple[str, int]) -> None:
-            try:
-                self.log_line.emit(f"Sesión iniciada desde {addr[0]}:{addr[1]}")
-                with conn:
-                    handle_client_session(conn, self.iface)
-                self.log_line.emit(f"Sesión finalizada ({addr[0]}:{addr[1]})")
-            except Exception as sess_exc:  # noqa: BLE001
-                self.log_line.emit(
-                    f"[ERROR sesión {addr[0]}:{addr[1]}] {sess_exc}"
-                )
-            finally:
-                session_sem.release()
-
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                srv.bind((self.host, self.port))
-                srv.listen(4)
-                srv.settimeout(0.5)
-                self.log_line.emit(
-                    f"Escuchando en {self.host}:{self.port} ({platform.system()}) + Beacon LAN activo"
-                )
-                while not self._stop_requested:
-                    try:
-                        conn, addr = srv.accept()
-                    except socket.timeout:
-                        continue
-                    session_sem.acquire()
-                    t = threading.Thread(
-                        target=_serve, args=(conn, addr), daemon=True
-                    )
-                    t.start()
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
-        finally:
-            beacon.stop()
-            self.stopped.emit()
-
-
-class BlinkWorker(QThread):
-    """Hilo ligero para parpadear el LED del puerto del switch."""
-
-    finished_blink = Signal()
-
-    def __init__(self, target_ip: str, duration_s: int = 8) -> None:
-        super().__init__()
-        self.target_ip = target_ip
-        self.duration_s = duration_s
-        self.cancel_event = threading.Event()
-
-    def run(self) -> None:
-        run_port_blink(
-            self.target_ip,
-            duration_s=self.duration_s,
-            cancel_event=self.cancel_event,
-        )
-        self.finished_blink.emit()
-
-
-class WiggleWorker(QThread):
-    """Hilo de Wiggle Test en vivo: envía sondas UDP continuas para detectar micro-cortes."""
-
-    sample = Signal(float, float)  # loss_pct, avg_rtt_ms
-    failed = Signal(str)
-    finished_wiggle = Signal()
-
-    def __init__(self, server_ip: str, port: int) -> None:
-        super().__init__()
-        self.server_ip = server_ip
-        self.port = port
-        self._stop_event = threading.Event()
-
-    def request_stop(self) -> None:
-        self._stop_event.set()
-
-    def run(self) -> None:
-        import struct
-        import time
-
-        try:
-            with socket.create_connection((self.server_ip, self.port), timeout=10.0) as ctrl:
-                ctrl.settimeout(10.0)
-                send_control_msg(ctrl, {"cmd": "START_WIGGLE", "max_duration_s": 120})
-                ready = recv_control_msg(ctrl)
-                udp_port = int(ready["data_port"])
-
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                    udp.settimeout(0.05)
-                    seq = 0
-                    while not self._stop_event.is_set():
-                        sent = 10
-                        received = 0
-                        rtts: list[float] = []
-                        for _ in range(sent):
-                            if self._stop_event.is_set():
-                                break
-                            t0 = time.perf_counter()
-                            pkt = struct.pack("!Qd", seq, t0) + b"\x55" * 32
-                            seq += 1
-                            udp.sendto(pkt, (self.server_ip, udp_port))
-                            try:
-                                _data, _ = udp.recvfrom(512)
-                                received += 1
-                                rtts.append((time.perf_counter() - t0) * 1000.0)
-                            except socket.timeout:
-                                pass
-                            time.sleep(0.03)
-                        loss_pct = round(((sent - received) / sent) * 100.0, 1)
-                        avg_rtt = round(sum(rtts) / len(rtts), 2) if rtts else 0.0
-                        self.sample.emit(loss_pct, avg_rtt)
-                    try:
-                        udp.sendto(b"WIGGLE_STOP", (self.server_ip, udp_port))
-                    except OSError:
-                        pass
-                send_control_msg(ctrl, {"cmd": "BYE"})
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
-        finally:
-            self.finished_wiggle.emit()
-
-
-class DiscoverWorker(QThread):
-    """Hilo en segundo plano para descubrir servidores ethqual en LAN sin congelar la UI."""
-
-    discovered = Signal(list)
-    failed = Signal(str)
-
-    def __init__(self, timeout_s: float = 0.9) -> None:
-        super().__init__()
-        self.timeout_s = timeout_s
-
-    def run(self) -> None:
-        try:
-            servers = discover_servers(timeout_s=self.timeout_s)
-            self.discovered.emit(servers)
-        except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
-
-
-class FlowLayout(QLayout):
-    """Layout adaptable que acomoda widgets en múltiples filas según el ancho disponible."""
-
-    def __init__(
-        self,
-        parent: QWidget | None = None,
-        margin: int = 0,
-        h_spacing: int = 10,
-        v_spacing: int = 8,
-    ) -> None:
-        super().__init__(parent)
-        self._items: list[QLayoutItem] = []
-        self._h_space = h_spacing
-        self._v_space = v_spacing
-        self.setContentsMargins(margin, margin, margin, margin)
-
-    def __del__(self) -> None:
-        item = self.takeAt(0)
-        while item is not None:
-            item = self.takeAt(0)
-
-    def addItem(self, item: QLayoutItem) -> None:
-        self._items.append(item)
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            return self._items[index]
-        return None
-
-    def takeAt(self, index: int) -> QLayoutItem | None:
-        if 0 <= index < len(self._items):
-            return self._items.pop(index)
-        return None
-
-    def expandingDirections(self) -> Qt.Orientation:
-        return Qt.Orientation(0)
-
-    def hasHeightForWidth(self) -> bool:
-        return True
-
-    def heightForWidth(self, width: int) -> int:
-        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
-
-    def setGeometry(self, rect: QRect) -> None:
-        super().setGeometry(rect)
-        self._do_layout(rect, test_only=False)
-
-    def sizeHint(self) -> QSize:
-        return self.minimumSize()
-
-    def minimumSize(self) -> QSize:
-        size = QSize()
-        for item in self._items:
-            size = size.expandedTo(item.minimumSize())
-        margins = self.contentsMargins()
-        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
-        return size
-
-    def _do_layout(self, rect: QRect, test_only: bool) -> int:
-        margins = self.contentsMargins()
-        effective = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
-        x = effective.x()
-        y = effective.y()
-        line_height = 0
-
-        for item in self._items:
-            wid = item.widget()
-            if wid is not None and not wid.isVisibleTo(wid.parentWidget()):
-                continue
-            item_size = item.sizeHint()
-            next_x = x + item_size.width() + self._h_space
-            if next_x - self._h_space > effective.right() + 1 and line_height > 0:
-                x = effective.x()
-                y = y + line_height + self._v_space
-                next_x = x + item_size.width() + self._h_space
-                line_height = 0
-
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), item_size))
-
-            x = next_x
-            line_height = max(line_height, item_size.height())
-
-        return y + line_height - rect.y() + margins.bottom()
-
-
-def _field_group(label_text: str, widget: QWidget) -> QWidget:
-    """Agrupa una etiqueta y su control para que no se separen al hacer wrap."""
-    container = QWidget()
-    container.setStyleSheet("background: transparent;")
-    lay = QHBoxLayout(container)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(6)
-    lbl = QLabel(label_text)
-    lbl.setStyleSheet("background: transparent;")
-    lay.addWidget(lbl)
-    lay.addWidget(widget)
-    return container
-
-
-def _make_scrollable_page(content: QWidget) -> QScrollArea:
-    """Envuelve una página en un QScrollArea sin bordes para pantallas pequeñas."""
-    scroll = QScrollArea()
-    scroll.setWidgetResizable(True)
-    scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    scroll.setWidget(content)
-    return scroll
-
-
-class WiggleSparkline(QWidget):
-    """Gráfica temporal minimalista de estabilidad (verde = 0% pérdida, rojo = micro-corte)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setMinimumHeight(42)
-        self.setMaximumHeight(48)
-        self._samples: list[float] = []  # pérdida % por ventana
-
-    def add_sample(self, loss_pct: float) -> None:
-        self._samples.append(loss_pct)
-        if len(self._samples) > 48:
-            self._samples.pop(0)
-        self.update()
-
-    def clear_samples(self) -> None:
-        self._samples.clear()
-        self.update()
-
-    def paintEvent(self, _event: Any) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.rect()
-        painter.fillRect(rect, QColor("#0B0D10"))
-        painter.setPen(QPen(QColor("#252A34"), 1))
-        painter.drawRoundedRect(rect.adjusted(0, 0, -1, -1), 6, 6)
-
-        if not self._samples:
-            painter.setPen(QColor("#64748B"))
-            painter.drawText(
-                rect.adjusted(8, 2, -8, -2),
-                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                "Wiggle Test inactivo (mueve conectores para probar falsos contactos)",
-            )
-            return
-
-        w = max(4, (rect.width() - 16) // 48)
-        x0 = 8
-        h_max = rect.height() - 10
-        for i, loss in enumerate(self._samples):
-            ok_pct = max(0.05, (100.0 - loss) / 100.0)
-            bar_h = max(4, int(h_max * ok_pct))
-            color = QColor("#10B981") if loss == 0.0 else QColor("#EF4444")
-            painter.fillRect(x0 + i * w, rect.height() - 5 - bar_h, max(2, w - 2), bar_h, color)
-
-
-def _make_kpi_card(title: str) -> tuple[QFrame, QLabel, QLabel]:
-    card = QFrame()
-    card.setObjectName("Card")
-    card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-    layout = QVBoxLayout(card)
-    layout.setContentsMargins(16, 14, 16, 14)
-    layout.setSpacing(6)
-
-    lbl_title = QLabel(title)
-    lbl_title.setObjectName("CardTitle")
-    lbl_title.setWordWrap(True)
-    lbl_val = QLabel("—")
-    lbl_val.setObjectName("KpiValue")
-    lbl_val.setWordWrap(True)
-    lbl_sub = QLabel("Sin datos")
-    lbl_sub.setObjectName("KpiSub")
-    lbl_sub.setWordWrap(True)
-
-    layout.addWidget(lbl_title)
-    layout.addWidget(lbl_val)
-    layout.addWidget(lbl_sub)
-    layout.addStretch(1)
-    return card, lbl_val, lbl_sub
+from ethqual.gui.storage import (
+    append_autosave,
+    get_autosave_path,
+    get_log_path,
+    get_prefs_path,
+    load_autosave,
+    load_prefs,
+    rewrite_autosave,
+    save_prefs,
+)
+from ethqual.gui.styles import APP_STYLESHEET, GUIDE_HTML, VERDICT_STYLE_MAP
+from ethqual.gui.widgets import (
+    BatchDialog,
+    FlowLayout,
+    WiggleSparkline,
+    field_group as _field_group,
+    make_kpi_card as _make_kpi_card,
+    make_scrollable_page as _make_scrollable_page,
+)
+from ethqual.gui.workers import (
+    BlinkWorker,
+    DiagnosticWorker,
+    DiscoverWorker,
+    ServerWorker,
+    WiggleWorker,
+)
+
+__all__ = [
+    "APP_STYLESHEET",
+    "BlinkWorker",
+    "DiagnosticWorker",
+    "DiscoverWorker",
+    "EthqualMainWindow",
+    "FlowLayout",
+    "MainWindow",
+    "ServerWorker",
+    "WiggleSparkline",
+    "WiggleWorker",
+    "main",
+]
 
 
 def _list_ipv4_interfaces() -> list[tuple[str, str]]:
@@ -701,8 +104,8 @@ class EthqualMainWindow(QMainWindow):
         self.setMinimumSize(360, 440)
 
         self._last_report: dict[str, Any] | None = None
-        self._autosave_path = Path.home() / ".ethqual" / "last_session.jsonl"
-        self._prefs_path = Path.home() / ".ethqual" / "prefs.json"
+        self._autosave_path = get_autosave_path()
+        self._prefs_path = get_prefs_path()
         self._session_reports: list[dict[str, Any]] = self._load_autosave()
         self._diag_worker: DiagnosticWorker | None = None
         self._srv_worker: ServerWorker | None = None
@@ -711,6 +114,7 @@ class EthqualMainWindow(QMainWindow):
         self._discover_worker: DiscoverWorker | None = None
         self._kpi_cols: int = 0
         self._applying_profile: bool = False
+        self._current_step_idx: int = 0
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -729,16 +133,20 @@ class EthqualMainWindow(QMainWindow):
         self._load_prefs()
         self._update_responsive_layout(self.width())
 
-        QShortcut(QKeySequence("Ctrl+Return"), self, self._start_diagnostic)
-        QShortcut(QKeySequence("Escape"), self, self._cancel_diagnostic)
+        QShortcut(QKeySequence("Ctrl+Return"), self, self._shortcut_start_diagnostic)
+        QShortcut(QKeySequence("Escape"), self, self._shortcut_cancel_diagnostic)
+
+    def _shortcut_start_diagnostic(self) -> None:
+        if self.stack.currentIndex() == 0:
+            self._start_diagnostic()
+
+    def _shortcut_cancel_diagnostic(self) -> None:
+        if self.stack.currentIndex() == 0:
+            self._cancel_diagnostic()
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        self._load_prefs()
         self._update_responsive_layout(self.width())
-
-        QShortcut(QKeySequence("Ctrl+Return"), self, self._start_diagnostic)
-        QShortcut(QKeySequence("Escape"), self, self._cancel_diagnostic)
 
     def _update_responsive_layout(self, width: int) -> None:
         """Adapta márgenes y columnas de tarjetas KPI según el ancho de la ventana."""
@@ -993,7 +401,10 @@ class EthqualMainWindow(QMainWindow):
         v_layout.setContentsMargins(16, 14, 16, 14)
         v_layout.setSpacing(4)
         self.lbl_verdict = QLabel("ESPERANDO EJECUCIÓN")
-        self.lbl_verdict.setFont(QFont("", 16, QFont.Weight.Bold))
+        verdict_font = self.lbl_verdict.font()
+        verdict_font.setPointSize(16)
+        verdict_font.setBold(True)
+        self.lbl_verdict.setFont(verdict_font)
         self.lbl_verdict.setWordWrap(True)
         self.lbl_verdict_detail = QLabel(
             "Conecta el equipo remoto en Modo Servidor e inicia la prueba."
@@ -1037,6 +448,7 @@ class EthqualMainWindow(QMainWindow):
         self.btn_undo_batch.setEnabled(bool(self._session_reports))
         self.btn_undo_batch.clicked.connect(self._undo_last_batch)
         self.btn_clear_batch = QPushButton("Limpiar Lote")
+        self.btn_clear_batch.setEnabled(bool(self._session_reports))
         self.btn_clear_batch.clicked.connect(self._clear_batch)
         self.btn_export_json = QPushButton("Exportar reporte.json")
         self.btn_export_json.setEnabled(False)
@@ -1130,26 +542,7 @@ class EthqualMainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         guide = QTextBrowser()
         guide.setObjectName("GuideBrowser")
-        guide.setHtml(
-            """
-            <h2 style="color:#F8FAFC;margin-top:0">Guía Rápida de Cualificación en Campo</h2>
-            <p style="color:#9AA4B5">Sigue estos pasos para evaluar un enlace Ethernet entre dos notebooks:</p>
-            <ol style="line-height:1.6;color:#E2E8F0">
-              <li><b>Preparación física:</b> Conecta ambas notebooks mediante el cable UTP o switch no gestionado. Si no hay DHCP, asigna IPs en la misma subred (ej. Servidor <code>192.168.50.20/24</code>, Cliente <code>192.168.50.10/24</code>).</li>
-              <li><b>Equipo Servidor:</b> Abre la pestaña <b>Modo Servidor</b>, verifica tu IP local (usa <i>Copiar IP</i>) y pulsa <b>Iniciar Servidor</b>.</li>
-              <li><b>Equipo Cliente:</b> En <b>Modo Cliente</b>, ingresa <i>Proyecto</i>, <i>ID Toma</i> (ej. <code>P1-R1-04</code>), selecciona un <i>Perfil</i> e introduce la IP del servidor.</li>
-              <li><b>Ejecución y Diagnóstico:</b> Pulsa <b>Iniciar Diagnóstico</b>. El stepper superior muestra las 5 fases en tiempo real; al finalizar verás el veredicto y las <b>acciones remediales</b> si hubiera fallos.</li>
-              <li><b>Entrega de Obra:</b> Cambia el <i>ID Toma</i> para probar más puntos en el mismo lote y exporta el consolidado con <b>Exportar Reporte HTML</b> (imprimible a PDF).</li>
-            </ol>
-            <h3 style="color:#F8FAFC">Qué significa cada veredicto</h3>
-            <ul style="line-height:1.6;color:#CBD5E1">
-              <li><b style="color:#10B981">APROBADO:</b> Velocidad esperada, Full-Duplex, throughput dentro de umbral, pérdida nula y cero errores NIC.</li>
-              <li><b style="color:#F59E0B">ADVERTENCIA:</b> Enlace operativo pero degradado (ej. caída de 1000 a 100 Mbps por fallo en pares 4-5/7-8, Half-Duplex o errores CRC).</li>
-              <li><b style="color:#EF4444">FALLO:</b> Host inalcanzable, throughput insuficiente, pérdida de paquetes UDP/ICMP o corrupción de bloques.</li>
-            </ul>
-            <p style="color:#8B95A7;font-size:12px"><i>Nota técnica: ethqual cualifica rendimiento, integridad y negociación activa IEEE 802.3; no reemplaza certificación RF de capa física (NEXT/FEXT/Atenuación en dB) bajo TIA-568.2-D.</i></p>
-            """
-        )
+        guide.setHtml(GUIDE_HTML)
         layout.addWidget(guide)
         return page
 
@@ -1218,16 +611,28 @@ class EthqualMainWindow(QMainWindow):
             self.btn_wiggle.setEnabled(False)
             self.btn_blink.setEnabled(True)
 
+    def _attach_worker_cleanup(self, attr_name: str, worker: QThread) -> None:
+        """Limpia la referencia y programa deleteLater() al terminar el QThread."""
+
+        def _cleanup() -> None:
+            if getattr(self, attr_name, None) is worker:
+                setattr(self, attr_name, None)
+            worker.deleteLater()
+
+        worker.finished.connect(_cleanup)
+
     def _discover_lan_servers(self) -> None:
         if self._discover_worker and self._discover_worker.isRunning():
             return
         self.btn_discover.setEnabled(False)
         self.btn_discover.setText("Buscando...")
         self.client_log.appendPlainText("Buscando servidores ethqual en la red local...")
-        self._discover_worker = DiscoverWorker(timeout_s=0.9)
-        self._discover_worker.discovered.connect(self._on_discover_finished)
-        self._discover_worker.failed.connect(self._on_discover_failed)
-        self._discover_worker.start()
+        worker = DiscoverWorker(timeout_s=0.9)
+        self._discover_worker = worker
+        worker.discovered.connect(self._on_discover_finished)
+        worker.failed.connect(self._on_discover_failed)
+        self._attach_worker_cleanup("_discover_worker", worker)
+        worker.start()
 
     def _on_discover_finished(self, servers: list[dict[str, Any]]) -> None:
         self.btn_discover.setEnabled(True)
@@ -1266,13 +671,19 @@ class EthqualMainWindow(QMainWindow):
             return
         target = self.in_server_ip.text().strip()
         if not target:
+            QMessageBox.warning(self, "Dato requerido", "Ingresa la IP del servidor para iniciar Blink Puerto.")
             return
         self._set_test_buttons_busy("blink")
         self.btn_blink.setText("Detener Blink")
         self.client_log.appendPlainText(f"Port Blink activo hacia {target} (8 s)...")
-        self._blink_worker = BlinkWorker(target, duration_s=8)
-        self._blink_worker.finished_blink.connect(self._on_blink_finished)
-        self._blink_worker.start()
+        worker = BlinkWorker(target, duration_s=8)
+        self._blink_worker = worker
+        worker.failed.connect(
+            lambda err: self.client_log.appendPlainText(f"[Blink ERROR] {err}")
+        )
+        worker.finished_blink.connect(self._on_blink_finished)
+        self._attach_worker_cleanup("_blink_worker", worker)
+        worker.start()
 
     def _on_blink_finished(self) -> None:
         self.btn_blink.setText("Blink Puerto")
@@ -1286,6 +697,7 @@ class EthqualMainWindow(QMainWindow):
             return
         server_ip = self.in_server_ip.text().strip()
         if not server_ip:
+            QMessageBox.warning(self, "Dato requerido", "Ingresa la IP del servidor para iniciar Wiggle Test.")
             return
         self._set_test_buttons_busy("wiggle")
         self.wiggle_chart.clear_samples()
@@ -1296,13 +708,15 @@ class EthqualMainWindow(QMainWindow):
         self.client_log.appendPlainText(
             f"Wiggle Test iniciado contra {server_ip}:{self.in_port.value()}. Mueve los conectores..."
         )
-        self._wiggle_worker = WiggleWorker(server_ip, self.in_port.value())
-        self._wiggle_worker.sample.connect(self._on_wiggle_sample)
-        self._wiggle_worker.failed.connect(
+        worker = WiggleWorker(server_ip, self.in_port.value())
+        self._wiggle_worker = worker
+        worker.sample.connect(self._on_wiggle_sample)
+        worker.failed.connect(
             lambda err: self.client_log.appendPlainText(f"[Wiggle ERROR] {err}")
         )
-        self._wiggle_worker.finished_wiggle.connect(self._on_wiggle_finished)
-        self._wiggle_worker.start()
+        worker.finished_wiggle.connect(self._on_wiggle_finished)
+        self._attach_worker_cleanup("_wiggle_worker", worker)
+        worker.start()
 
     def _on_wiggle_sample(self, loss_pct: float, avg_rtt: float) -> None:
         self.wiggle_chart.add_sample(loss_pct)
@@ -1327,6 +741,8 @@ class EthqualMainWindow(QMainWindow):
         self.srv_log.appendPlainText(f"IP copiada al portapapeles: {ip_to_copy}")
 
     def _set_step_state(self, active_idx: int, failed: bool = False) -> None:
+        if self._step_pills:
+            self._current_step_idx = max(0, min(active_idx, len(self._step_pills) - 1))
         for i, pill in enumerate(self._step_pills):
             if failed and i == active_idx:
                 state = "error"
@@ -1342,6 +758,8 @@ class EthqualMainWindow(QMainWindow):
 
     def _start_diagnostic(self) -> None:
         if not self.btn_run.isEnabled():
+            return
+        if self._diag_worker and self._diag_worker.isRunning():
             return
         server_ip = self.in_server_ip.text().strip()
         if not server_ip:
@@ -1379,13 +797,15 @@ class EthqualMainWindow(QMainWindow):
             "VerdictNeutral", "EJECUTANDO...", "Realizando pruebas secuenciales en el enlace."
         )
 
-        self._diag_worker = DiagnosticWorker(
+        worker = DiagnosticWorker(
             cfg, soak_rounds=self.in_soak_rounds.value(), soak_interval_s=10
         )
-        self._diag_worker.progress.connect(self._on_diag_progress)
-        self._diag_worker.finished_report.connect(self._on_diag_finished)
-        self._diag_worker.failed.connect(self._on_diag_failed)
-        self._diag_worker.start()
+        self._diag_worker = worker
+        worker.progress.connect(self._on_diag_progress)
+        worker.finished_report.connect(self._on_diag_finished)
+        worker.failed.connect(self._on_diag_failed)
+        self._attach_worker_cleanup("_diag_worker", worker)
+        worker.start()
 
     def _on_diag_progress(self, pct: int, msg: str) -> None:
         self.progress_bar.setValue(pct)
@@ -1412,134 +832,66 @@ class EthqualMainWindow(QMainWindow):
         self.lbl_verdict_detail.setText(detail)
 
     def _load_autosave(self) -> list[dict[str, Any]]:
-        if not self._autosave_path.exists():
-            return []
-        loaded: list[dict[str, Any]] = []
-        try:
-            for line in self._autosave_path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    loaded.append(json.loads(line))
-        except (OSError, json.JSONDecodeError):
-            return []
-        return loaded
+        return load_autosave(self._autosave_path)
 
     def _append_autosave(self, report: dict[str, Any]) -> None:
-        try:
-            self._autosave_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._autosave_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(report, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        append_autosave(report, self._autosave_path)
 
     def _rewrite_autosave(self) -> None:
-        try:
-            if not self._session_reports:
-                if self._autosave_path.exists():
-                    self._autosave_path.unlink()
-                return
-            self._autosave_path.parent.mkdir(parents=True, exist_ok=True)
-            lines = [json.dumps(r, ensure_ascii=False) for r in self._session_reports]
-            self._autosave_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError:
-            pass
+        rewrite_autosave(self._session_reports, self._autosave_path)
 
     def _show_batch_dialog(self) -> None:
         if not self._session_reports:
             return
-        dlg = QDialog(self)
-        dlg.setWindowTitle(f"Tomas en el lote actual ({len(self._session_reports)})")
-        dlg.resize(760, 420)
-        dlg.setMinimumSize(340, 260)
-        v_lay = QVBoxLayout(dlg)
 
-        table = QTableWidget(len(self._session_reports), 6, dlg)
-        table.setHorizontalHeaderLabels(
-            ["ID Toma", "Proyecto", "Veredicto", "Throughput", "PHY (C/S)", "RTT / Pérdida"]
-        )
-        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-
-        verdict_colors = {
-            "APROBADO": QColor("#10B981"),
-            "ADVERTENCIA": QColor("#F59E0B"),
-            "FALLO": QColor("#EF4444"),
-        }
-        for row_idx, rep in enumerate(self._session_reports):
-            meta = rep.get("metadata", {})
-            tests = rep.get("tests", {})
-            tp = tests.get("throughput", {}).get("server_rx", {}).get("throughput_mbps", 0.0)
-            conn = tests.get("connectivity_layer2", {})
-            phy_c = rep.get("phy_link_diagnosis", {}).get("client", {}).get("link_info", {}).get("speed_mbps", "—")
-            phy_s = rep.get("phy_link_diagnosis", {}).get("server", {}).get("link_info", {}).get("speed_mbps", "—")
-            verdict = str(rep.get("verdict") or "")
-            vals = [
-                str(meta.get("cable_id") or f"TOMA-{row_idx + 1}"),
-                str(meta.get("project_name") or ""),
-                verdict,
-                f"{tp} Mbps",
-                f"{phy_c} / {phy_s} Mbps",
-                f"{conn.get('rtt_avg_ms', '—')} ms ({conn.get('packet_loss_pct', 0)}%)",
-            ]
-            for col_idx, txt in enumerate(vals):
-                item = QTableWidgetItem(txt)
-                if col_idx == 2 and verdict in verdict_colors:
-                    item.setForeground(verdict_colors[verdict])
-                table.setItem(row_idx, col_idx, item)
-
-        v_lay.addWidget(table)
-        btn_row = QHBoxLayout()
-        btn_del = QPushButton("Eliminar seleccionada", dlg)
-        btn_del.setObjectName("DangerBtn")
-
-        def _delete_selected() -> None:
-            row = table.currentRow()
+        def _delete_row(row: int) -> dict[str, Any] | None:
             if row < 0 or row >= len(self._session_reports):
-                return
+                return None
             removed = self._session_reports.pop(row)
-            table.removeRow(row)
-            count = len(self._session_reports)
-            self.lbl_batch.setText(f"Lote actual: {count} toma(s)")
-            self.btn_view_batch.setEnabled(bool(count))
-            self.btn_undo_batch.setEnabled(bool(count))
-            self.btn_export_html.setEnabled(bool(count))
-            self.btn_export_labels.setEnabled(bool(count))
+            self._update_batch_ui()
             self._rewrite_autosave()
-            cid = removed.get("metadata", {}).get("cable_id", "toma")
+            cid = (removed.get("metadata") or {}).get("cable_id", "toma")
             self.client_log.appendPlainText(f"Se eliminó '{cid}' del lote actual.")
-            dlg.setWindowTitle(f"Tomas en el lote actual ({count})")
+            return removed
 
-        btn_del.clicked.connect(_delete_selected)
-        btn_close = QPushButton("Cerrar", dlg)
-        btn_close.clicked.connect(dlg.accept)
-        btn_row.addWidget(btn_del)
-        btn_row.addStretch(1)
-        btn_row.addWidget(btn_close)
-        v_lay.addLayout(btn_row)
+        dlg = BatchDialog(self._session_reports, _delete_row, parent=self)
         dlg.exec()
+
+    def _update_batch_ui(self) -> None:
+        count = len(self._session_reports)
+        has_items = bool(count)
+        self.lbl_batch.setText(f"Lote actual: {count} toma(s)")
+        self.btn_view_batch.setEnabled(has_items)
+        self.btn_undo_batch.setEnabled(has_items)
+        self.btn_clear_batch.setEnabled(has_items)
+        self.btn_export_html.setEnabled(has_items)
+        self.btn_export_labels.setEnabled(has_items)
 
     def _undo_last_batch(self) -> None:
         if not self._session_reports:
             return
         removed = self._session_reports.pop()
         cable_id = removed.get("metadata", {}).get("cable_id", "toma")
-        count = len(self._session_reports)
-        self.lbl_batch.setText(f"Lote actual: {count} toma(s)")
-        self.btn_view_batch.setEnabled(bool(count))
-        self.btn_undo_batch.setEnabled(bool(count))
-        self.btn_export_html.setEnabled(bool(count))
-        self.btn_export_labels.setEnabled(bool(count))
+        self._update_batch_ui()
         self._rewrite_autosave()
         self.client_log.appendPlainText(f"Se eliminó '{cable_id}' del lote actual.")
 
     def _clear_batch(self) -> None:
+        if not self._session_reports:
+            return
+        reply = QMessageBox.question(
+            self,
+            "Limpiar lote actual",
+            f"¿Eliminar las {len(self._session_reports)} toma(s) guardadas en el lote actual?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
         self._session_reports.clear()
-        self.lbl_batch.setText("Lote actual: 0 toma(s)")
-        self.btn_view_batch.setEnabled(False)
-        self.btn_undo_batch.setEnabled(False)
-        self.btn_export_html.setEnabled(False)
-        self.btn_export_labels.setEnabled(False)
+        self._update_batch_ui()
         self._rewrite_autosave()
+        self.client_log.appendPlainText("Lote actual limpiado.")
 
     def _increment_cable_id(self) -> None:
         cur = self.in_cable_id.text().strip()
@@ -1560,111 +912,135 @@ class EthqualMainWindow(QMainWindow):
         self._session_reports.append(report)
         self._append_autosave(report)
         self._increment_cable_id()
-        self.lbl_batch.setText(f"Lote actual: {len(self._session_reports)} toma(s)")
         self._set_test_buttons_busy(None)
-        self.btn_view_batch.setEnabled(True)
-        self.btn_undo_batch.setEnabled(True)
+        self._update_batch_ui()
         self.btn_export_json.setEnabled(True)
         self.btn_export_md.setEnabled(True)
-        self.btn_export_html.setEnabled(True)
-        self.btn_export_labels.setEnabled(True)
 
-        verdict = report["verdict"]
-        reasons = report["verdict_reasons"]
-        style_map = {
-            "APROBADO": "VerdictPass",
-            "ADVERTENCIA": "VerdictWarn",
-            "FALLO": "VerdictFail",
-        }
+        verdict = str(report.get("verdict") or "DESCONOCIDO")
+        reasons = report.get("verdict_reasons") or []
+        soak = report.get("soak_summary")
         detail = (
-            " · ".join(reasons)
+            " · ".join(str(r) for r in reasons)
             if reasons
             else "Todos los parámetros se encuentran dentro de los umbrales configurados."
         )
+        if isinstance(soak, dict):
+            soak_txt = (
+                f"Soak ({soak.get('rounds_completed', 0)} rondas): "
+                f"Aprob={soak.get('passed_rounds', 0)} / Adv={soak.get('warned_rounds', 0)} / Fallo={soak.get('failed_rounds', 0)} · "
+                f"Min/Prom/Máx={soak.get('min_throughput_mbps', 0.0)}/{soak.get('avg_throughput_mbps', 0.0)}/{soak.get('max_throughput_mbps', 0.0)} Mbps"
+            )
+            detail = f"{detail}\n{soak_txt}"
+            self.client_log.appendPlainText(f"--- RESUMEN SOAK TEST ---\n{soak_txt}")
         self._set_verdict_style(
-            style_map.get(verdict, "VerdictNeutral"), f"VEREDICTO: {verdict}", detail
+            VERDICT_STYLE_MAP.get(verdict, "VerdictNeutral"), f"VEREDICTO: {verdict}", detail
         )
 
-        tests = report["tests"]
-        tp_rx = tests["throughput"]["server_rx"].get("throughput_mbps", 0.0)
-        tp_rev = tests["throughput"].get("reverse")
-        tp_dup = tests["throughput"].get("full_duplex")
-        streams = tests["throughput"]["server_rx"].get("streams", 1)
-        if tp_rev:
-            rev_mbps = tp_rev["client_rx"].get("throughput_mbps", 0.0)
+        tests = report.get("tests") or {}
+        tp_section = tests.get("throughput") or {}
+        tp_srv_rx = tp_section.get("server_rx") or {}
+        tp_rx = tp_srv_rx.get("throughput_mbps", 0.0)
+        tp_rev = tp_section.get("reverse")
+        tp_dup = tp_section.get("full_duplex")
+        streams = tp_srv_rx.get("streams", 1)
+        if isinstance(tp_rev, dict):
+            rev_mbps = (tp_rev.get("client_rx") or {}).get("throughput_mbps", 0.0)
             self.kpi_tp_val.setText(f"{tp_rx} / {rev_mbps} Mbps")
         else:
             self.kpi_tp_val.setText(f"{tp_rx} Mbps")
 
         dup_note = (
-            f" · Full-Duplex: {tp_dup['server_rx'].get('throughput_mbps')}/{tp_dup['client_rx'].get('throughput_mbps')} Mbps"
-            if tp_dup
+            f" · Full-Duplex: {(tp_dup.get('server_rx') or {}).get('throughput_mbps', 0.0)}/"
+            f"{(tp_dup.get('client_rx') or {}).get('throughput_mbps', 0.0)} Mbps"
+            if isinstance(tp_dup, dict)
             else ""
         )
         self.kpi_tp_sub.setText(f"{streams} flujo(s) TCP{dup_note}")
 
-        conn = tests["connectivity_layer2"]
+        conn = tests.get("connectivity_layer2") or {}
         rtt = conn.get("rtt_avg_ms")
-        auto = report.get("network_autotest", {})
+        auto = report.get("network_autotest") or {}
         gw = auto.get("gateway_ip") or "N/A"
-        dns_ok = "OK" if auto.get("dns", {}).get("ok") else "Sin DNS"
-        neighbors = auto.get("lldp", {}).get("neighbors") or []
+        dns_ok = "OK" if (auto.get("dns") or {}).get("ok") else "Sin DNS"
+        neighbors = (auto.get("lldp") or {}).get("neighbors") or []
         lldp_txt = (
             f" · LLDP: {neighbors[0].get('switch_name')}/{neighbors[0].get('port_id')}"
-            if neighbors
+            if neighbors and isinstance(neighbors[0], dict)
             else ""
         )
         self.kpi_l2_val.setText(f"{rtt if rtt is not None else '—'} ms")
         self.kpi_l2_sub.setText(
-            f"Pérdida: {conn.get('packet_loss_pct')}% · MAC: {conn.get('arp_mac') or 'N/A'}\n"
+            f"Pérdida: {conn.get('packet_loss_pct', '—')}% · MAC: {conn.get('arp_mac') or 'N/A'}\n"
             f"GW: {gw} · DNS: {dns_ok}{lldp_txt}"
         )
 
-        ber = tests["data_integrity_ber"]["server_rx"]
+        ber = (tests.get("data_integrity_ber") or {}).get("server_rx") or {}
         udp = tests.get("udp_jitter")
         sweep = tests.get("udp_sweep")
         self.kpi_ber_val.setText(f"BER {ber.get('application_ber', 0.0)}")
         udp_parts = []
-        if udp:
-            udp_parts.append(f"UDP: {udp['server_rx']['loss_pct']}% / {udp['server_rx']['jitter_ms']} ms")
-        if sweep:
-            worst = max(sweep, key=lambda x: float(x["server_rx"].get("loss_pct", 0.0)))
-            udp_parts.append(f"Barrido ({len(sweep)} pasos): máx pérdida {worst['server_rx']['loss_pct']}%")
+        if isinstance(udp, dict):
+            udp_rx = udp.get("server_rx") or {}
+            udp_parts.append(
+                f"UDP: {udp_rx.get('loss_pct', '—')}% / {udp_rx.get('jitter_ms', '—')} ms"
+            )
+        if isinstance(sweep, list) and sweep:
+            worst = max(
+                sweep,
+                key=lambda x: float((x.get("server_rx") or {}).get("loss_pct", 0.0)),
+            )
+            worst_loss = (worst.get("server_rx") or {}).get("loss_pct", 0.0)
+            udp_parts.append(f"Barrido ({len(sweep)} pasos): máx pérdida {worst_loss}%")
         udp_txt = " · ".join(udp_parts) if udp_parts else "UDP Jitter no ejecutado"
         self.kpi_ber_sub.setText(
             f"Bloques corruptos: {ber.get('corrupted_blocks', 0)} · {udp_txt}"
         )
 
-        phy_c = report["phy_link_diagnosis"]["client"]
-        phy_s = report["phy_link_diagnosis"]["server"]
-        self.kpi_phy_val.setText(
-            f"{phy_c['link_info'].get('speed_mbps')} / {phy_s['link_info'].get('speed_mbps')} Mbps"
-        )
+        phy_diag = report.get("phy_link_diagnosis") or {}
+        phy_c = phy_diag.get("client") or {}
+        phy_s = phy_diag.get("server") or {}
+        phy_c_speed = (phy_c.get("link_info") or {}).get("speed_mbps", "—")
+        phy_s_speed = (phy_s.get("link_info") or {}).get("speed_mbps", "—")
+        self.kpi_phy_val.setText(f"{phy_c_speed} / {phy_s_speed} Mbps")
         self.kpi_phy_sub.setText(
-            f"Cliente: {phy_c['status']} (err Δ={phy_c['total_nic_errors_delta']}) · "
-            f"Servidor: {phy_s['status']} (err Δ={phy_s['total_nic_errors_delta']})"
+            f"Cliente: {phy_c.get('status', '—')} (err Δ={phy_c.get('total_nic_errors_delta', '—')}) · "
+            f"Servidor: {phy_s.get('status', '—')} (err Δ={phy_s.get('total_nic_errors_delta', '—')})"
         )
 
         rems = report.get("remediations") or []
         if rems:
             self.client_log.appendPlainText("--- REMEDIALES SUGERIDOS ---")
             for rm in rems:
+                if not isinstance(rm, dict):
+                    continue
                 self.client_log.appendPlainText(
-                    f"[{rm['severity']}] {rm['issue']}\n"
-                    f"  Causa: {rm['cause']}\n"
-                    f"  Acción: {rm['action']}"
+                    f"[{rm.get('severity', 'INFO')}] {rm.get('issue', '')}\n"
+                    f"  Causa: {rm.get('cause', '')}\n"
+                    f"  Acción: {rm.get('action', '')}"
                 )
         else:
             self.client_log.appendPlainText("Sin hallazgos: el enlace cumple todos los umbrales.")
 
     def _on_diag_failed(self, err: str) -> None:
         self._set_test_buttons_busy(None)
+        has_last = self._last_report is not None
+        self.btn_export_json.setEnabled(has_last)
+        self.btn_export_md.setEnabled(has_last)
         self.progress_bar.setValue(0)
+        is_cancel = "cancelad" in err.lower()
+        if is_cancel:
+            self.lbl_progress.setText("Diagnóstico cancelado por el usuario.")
+            self._set_step_state(self._current_step_idx, failed=False)
+            self.client_log.appendPlainText(f"[CANCELADO] {err}")
+            self._set_verdict_style("VerdictWarn", "DIAGNÓSTICO CANCELADO", err)
+            return
+
         self.lbl_progress.setText("Error durante la ejecución.")
-        self._set_step_state(0, failed=True)
+        self._set_step_state(self._current_step_idx, failed=True)
         self.client_log.appendPlainText(f"[ERROR] {err}")
         self.client_log.appendPlainText(
-            "  Acción sugerida: Verificar que el Servidor esté iniciado, la IP/puerto 5000 sean correctos y el firewall permita TCP/ICMP."
+            f"  Acción sugerida: Verificar que el Servidor esté iniciado, la IP/puerto {self.in_port.value()} sean correctos y el firewall permita TCP/ICMP."
         )
         self._set_verdict_style("VerdictFail", "ERROR DE CONEXIÓN", err)
 
@@ -1725,11 +1101,17 @@ class EthqualMainWindow(QMainWindow):
         if not path:
             return
         try:
-            if path.lower().endswith(".csv") or "CSV" in selected_filter:
-                write_labels_csv(path, self._session_reports)
+            want_csv = "CSV" in selected_filter or path.lower().endswith(".csv")
+            out_path = Path(path)
+            if want_csv:
+                if out_path.suffix.lower() != ".csv":
+                    out_path = out_path.with_suffix(".csv")
+                write_labels_csv(out_path, self._session_reports)
             else:
-                write_labels_html(path, self._session_reports)
-            self.client_log.appendPlainText(f"Etiquetas exportadas: {path}")
+                if out_path.suffix.lower() != ".html":
+                    out_path = out_path.with_suffix(".html")
+                write_labels_html(out_path, self._session_reports)
+            self.client_log.appendPlainText(f"Etiquetas exportadas: {out_path}")
         except OSError as exc:
             QMessageBox.critical(self, "Error al exportar etiquetas", str(exc))
 
@@ -1743,20 +1125,28 @@ class EthqualMainWindow(QMainWindow):
         port = self.in_srv_port.value()
         iface = self.in_srv_iface.currentData()
 
-        self._srv_worker = ServerWorker(host, port, iface)
-        self._srv_worker.log_line.connect(self.srv_log.appendPlainText)
-        self._srv_worker.failed.connect(
+        worker = ServerWorker(host, port, iface)
+        self._srv_worker = worker
+        worker.log_line.connect(self.srv_log.appendPlainText)
+        worker.failed.connect(
             lambda err: self.srv_log.appendPlainText(f"[ERROR] {err}")
         )
-        self._srv_worker.stopped.connect(self._on_server_stopped)
-        self._srv_worker.start()
+        worker.stopped.connect(self._on_server_stopped)
+        self._attach_worker_cleanup("_srv_worker", worker)
+        worker.start()
 
+        self.in_srv_host.setEnabled(False)
+        self.in_srv_port.setEnabled(False)
+        self.in_srv_iface.setEnabled(False)
         self.btn_srv_toggle.setText("Detener Servidor")
         self.btn_srv_toggle.setObjectName("DangerBtn")
         self.btn_srv_toggle.style().unpolish(self.btn_srv_toggle)
         self.btn_srv_toggle.style().polish(self.btn_srv_toggle)
 
     def _on_server_stopped(self) -> None:
+        self.in_srv_host.setEnabled(True)
+        self.in_srv_port.setEnabled(True)
+        self.in_srv_iface.setEnabled(True)
         self.btn_srv_toggle.setEnabled(True)
         self.btn_srv_toggle.setText("Iniciar Servidor")
         self.btn_srv_toggle.setObjectName("PrimaryBtn")
@@ -1765,13 +1155,8 @@ class EthqualMainWindow(QMainWindow):
         self.srv_log.appendPlainText("Servidor detenido.")
 
     def _load_prefs(self) -> None:
-        if not self._prefs_path.exists():
-            return
-        try:
-            data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if not isinstance(data, dict):
+        data = load_prefs(self._prefs_path)
+        if not data:
             return
         if isinstance(data.get("project"), str) and data["project"]:
             self.in_project.setText(data["project"])
@@ -1800,49 +1185,60 @@ class EthqualMainWindow(QMainWindow):
             "window_w": self.width(),
             "window_h": self.height(),
         }
-        try:
-            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            self._prefs_path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        save_prefs(payload, self._prefs_path)
 
     def closeEvent(self, event: Any) -> None:
         self._save_prefs()
+        workers: list[tuple[QThread | None, int]] = [
+            (self._diag_worker, 2000),
+            (self._wiggle_worker, 1500),
+            (self._blink_worker, 1000),
+            (self._discover_worker, 1500),
+            (self._srv_worker, 2500),
+        ]
         if self._diag_worker and self._diag_worker.isRunning():
             self._diag_worker.request_cancel()
-            self._diag_worker.wait(1000)
         if self._wiggle_worker and self._wiggle_worker.isRunning():
             self._wiggle_worker.request_stop()
-            self._wiggle_worker.wait(1000)
         if self._blink_worker and self._blink_worker.isRunning():
             self._blink_worker.cancel_event.set()
-            self._blink_worker.wait(500)
         if self._discover_worker and self._discover_worker.isRunning():
-            self._discover_worker.wait(500)
+            self._discover_worker.request_cancel()
         if self._srv_worker and self._srv_worker.isRunning():
             self._srv_worker.request_stop()
-            self._srv_worker.wait(1500)
+
+        for worker, timeout_ms in workers:
+            if worker is None:
+                continue
+            try:
+                worker.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            if worker.isRunning():
+                worker.wait(timeout_ms)
         super().closeEvent(event)
+
+
+MainWindow = EthqualMainWindow
 
 
 def _resolve_icon_path() -> Path | None:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent.parent))
-    for candidate in (base / "ethqual" / "assets" / "icon.png", base / "assets" / "icon.png"):
-        if candidate.is_file():
-            return candidate
+    filenames = ("icon.ico", "icon.png") if sys.platform == "win32" else ("icon.png",)
+    for name in filenames:
+        for candidate in (base / "ethqual" / "assets" / name, base / "assets" / name):
+            if candidate.is_file():
+                return candidate
     return None
 
 
 def _setup_windowed_logging() -> None:
     """Registra errores en ~/.ethqual/ethqual.log cuando la app corre sin consola (--windowed)."""
-    log_dir = Path.home() / ".ethqual"
+    log_path = get_log_path()
     try:
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(
-            filename=str(log_dir / "ethqual.log"),
+            filename=str(log_path),
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(message)s",
         )
@@ -1852,8 +1248,13 @@ def _setup_windowed_logging() -> None:
     def _excepthook(exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         tb_text = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
         logging.error("Excepción no controlada:\n%s", tb_text)
-        if QApplication.instance() is not None:
-            QMessageBox.critical(None, "Error inesperado — ethqual", f"{exc_val}\n\nDetalle guardado en ~/.ethqual/ethqual.log")
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() == app.thread():
+            QMessageBox.critical(
+                None,
+                "Error inesperado — ethqual",
+                f"{exc_val}\n\nDetalle guardado en ~/.ethqual/ethqual.log",
+            )
 
     sys.excepthook = _excepthook
 
@@ -1862,7 +1263,7 @@ def main() -> None:
     _setup_windowed_logging()
     app = QApplication(sys.argv)
     app.setApplicationName("ethqual")
-    app.setApplicationVersion("0.3.0")
+    app.setApplicationVersion(__version__)
     icon_path = _resolve_icon_path()
     if icon_path is not None:
         app.setWindowIcon(QIcon(str(icon_path)))

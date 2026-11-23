@@ -47,6 +47,71 @@ def _badge_class(verdict: str) -> str:
     return "fail"
 
 
+def write_markdown_summary(path: str, report: dict[str, Any]) -> None:
+    """Exporta un resumen legible en Markdown a partir del reporte consolidado."""
+    meta = report["metadata"]
+    tests = report["tests"]
+    conn = tests["connectivity_layer2"]
+    tp_rx = tests["throughput"]["server_rx"]
+    tp_rev = tests["throughput"].get("reverse")
+    tp_dup = tests["throughput"].get("full_duplex")
+    ber = tests["data_integrity_ber"]["server_rx"]
+    udp = tests.get("udp_jitter")
+    phy_c = report["phy_link_diagnosis"]["client"]
+    phy_s = report["phy_link_diagnosis"]["server"]
+
+    lines = [
+        f"# Reporte de Cualificación Ethernet — {report['verdict']}",
+        "",
+        f"- **Fecha (UTC):** {meta['timestamp_utc']}",
+        f"- **Cliente:** {meta['client']['hostname']} (`{meta['client']['ip']}` / `{meta['client']['interface']}`)",
+        f"- **Servidor:** {meta['server']['hostname']} (`{meta['server']['ip']}` / `{meta['server']['interface']}`)",
+        "",
+        "## Resultados",
+        "| Prueba | Métrica | Valor |",
+        "| :--- | :--- | :--- |",
+        f"| Conectividad ICMP | Pérdida / RTT medio | {conn['packet_loss_pct']}% / {conn['rtt_avg_ms']} ms |",
+        f"| Capa 2 (ARP) | MAC resuelta | `{conn['arp_mac'] or 'N/A'}` |",
+        f"| Throughput TCP (C→S) | Ancho de banda RX ({tp_rx.get('streams', 1)} flujos) | {tp_rx.get('throughput_mbps')} Mbps |",
+    ]
+    if tp_rev:
+        lines.append(
+            f"| Throughput TCP (S→C) | Ancho de banda RX ({tp_rev['client_rx'].get('streams', 1)} flujos) | {tp_rev['client_rx'].get('throughput_mbps')} Mbps |"
+        )
+    if tp_dup:
+        lines.append(
+            f"| Full-Duplex Simultáneo | C→S RX / S→C RX | {tp_dup['server_rx'].get('throughput_mbps')} / {tp_dup['client_rx'].get('throughput_mbps')} Mbps |"
+        )
+    lines.append(
+        f"| Integridad (BER App) | Bloques corruptos / BER | {ber.get('corrupted_blocks')} / {ber.get('application_ber')} |"
+    )
+    if udp:
+        urx = udp["server_rx"]
+        lines.append(
+            f"| UDP Jitter | Pérdida / Jitter | {urx.get('loss_pct')}% / {urx.get('jitter_ms')} ms |"
+        )
+    if tests.get("udp_sweep"):
+        worst = max(tests["udp_sweep"], key=lambda x: float(x["server_rx"].get("loss_pct", 0.0)))
+        lines.append(
+            f"| Barrido UDP (RFC 2544) | Peor pérdida / Jitter | {worst['server_rx'].get('loss_pct')}% ({worst['packet_size_bytes']}B@{worst['pps_target']}pps) / {worst['server_rx'].get('jitter_ms')} ms |"
+        )
+    lines.extend([
+        f"| Enlace PHY Cliente | Velocidad / Dúplex / Estado | {phy_c['link_info'].get('speed_mbps')} Mbps / {phy_c['link_info'].get('duplex')} / {phy_c['status']} |",
+        f"| Enlace PHY Servidor | Velocidad / Dúplex / Estado | {phy_s['link_info'].get('speed_mbps')} Mbps / {phy_s['link_info'].get('duplex')} / {phy_s['status']} |",
+    ])
+    if report["verdict_reasons"]:
+        lines.extend(["", "## Motivos del Veredicto"])
+        lines.extend(f"- {r}" for r in report["verdict_reasons"])
+    if report.get("remediations"):
+        lines.extend(["", "## Acciones Correctivas / Remediales"])
+        for rem in report["remediations"]:
+            lines.append(
+                f"- **[{rem['severity']}] {rem['issue']}** — *Causa:* {rem['cause']} → *Acción:* {rem['action']}"
+            )
+
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def write_html_report(path: str, reports: list[dict[str, Any]]) -> None:
     """Genera un reporte HTML autocontenido e imprimible para 1 o N tomas de un proyecto."""
     if not reports:
@@ -91,13 +156,20 @@ def write_html_report(path: str, reports: list[dict[str, Any]]) -> None:
         else:
             lldp_txt = "<span class='muted'>N/A</span>"
         verdict = str(rep.get("verdict", "FALLO"))
-        cable_id = html.escape(str(meta.get("cable_id") or f"TOMA-{idx:02d}"))
+        raw_cable_id = str(meta.get("cable_id") or f"TOMA-{idx:02d}")
+        cable_id = html.escape(raw_cable_id)
         profile = html.escape(str(meta.get("profile_name") or "Estándar"))
+        tp_mbps = html.escape(str(tp_rx.get("throughput_mbps", 0)))
         rev_txt = (
-            f" / {tp_rev['client_rx'].get('throughput_mbps')} Mbps"
+            f" / {html.escape(str(tp_rev['client_rx'].get('throughput_mbps')))} Mbps"
             if tp_rev and tp_rev.get("client_rx")
             else ""
         )
+        rtt_avg = html.escape(str(conn.get("rtt_avg_ms", "—")))
+        loss_pct = html.escape(str(conn.get("packet_loss_pct", 0)))
+        spd_c = html.escape(str(phy_c.get("link_info", {}).get("speed_mbps", "—")))
+        spd_s = html.escape(str(phy_s.get("link_info", {}).get("speed_mbps", "—")))
+        corrupted = html.escape(str(ber.get("corrupted_blocks", 0)))
         reasons = "; ".join(rep.get("verdict_reasons") or []) or "Dentro de umbrales"
         rem_list = rep.get("remediations") or []
         rem_html = (
@@ -111,14 +183,13 @@ def write_html_report(path: str, reports: list[dict[str, Any]]) -> None:
 
         rows_html.append(
             f"<tr>"
-            f"<td><strong>{cable_id}</strong><br><span class='muted'>{profile}</span><br>{_code39_svg(cable_id, 18)}</td>"
+            f"<td><strong>{cable_id}</strong><br><span class='muted'>{profile}</span><br>{_code39_svg(raw_cable_id, 18)}</td>"
             f"<td><span class='badge {_badge_class(verdict)}'>{html.escape(verdict)}</span></td>"
-            f"<td>{tp_rx.get('throughput_mbps', 0)} Mbps{rev_txt}</td>"
-            f"<td>{conn.get('rtt_avg_ms', '—')} ms ({conn.get('packet_loss_pct', 0)}%)</td>"
-            f"<td>{phy_c.get('link_info', {}).get('speed_mbps', '—')} / "
-            f"{phy_s.get('link_info', {}).get('speed_mbps', '—')} Mbps</td>"
+            f"<td>{tp_mbps} Mbps{rev_txt}</td>"
+            f"<td>{rtt_avg} ms ({loss_pct}%)</td>"
+            f"<td>{spd_c} / {spd_s} Mbps</td>"
             f"<td>{lldp_txt}</td>"
-            f"<td>{ber.get('corrupted_blocks', 0)} err</td>"
+            f"<td>{corrupted} err</td>"
             f"<td class='muted'>{html.escape(reasons)}{'<br>' + rem_html if rem_html else ''}</td>"
             f"</tr>"
         )
@@ -205,6 +276,13 @@ def write_html_report(path: str, reports: list[dict[str, Any]]) -> None:
     Path(path).write_text(doc, encoding="utf-8")
 
 
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Neutraliza prefijos de fórmula en celdas CSV (CSV Injection)."""
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
+
+
 def write_labels_csv(path: str, reports: list[dict[str, Any]]) -> None:
     """Exporta etiquetas por toma en CSV listas para impresoras de rotulación (Dymo/P-Touch)."""
     with Path(path).open("w", newline="", encoding="utf-8") as fh:
@@ -215,12 +293,12 @@ def write_labels_csv(path: str, reports: list[dict[str, Any]]) -> None:
             tp = rep.get("tests", {}).get("throughput", {}).get("server_rx", {}).get("throughput_mbps", 0)
             spd = rep.get("phy_link_diagnosis", {}).get("client", {}).get("link_info", {}).get("speed_mbps", "")
             writer.writerow([
-                meta.get("project_name") or "Proyecto",
-                meta.get("cable_id") or f"TOMA-{idx:02d}",
-                rep.get("verdict", ""),
-                spd,
-                tp,
-                meta.get("timestamp_utc", ""),
+                _sanitize_csv_cell(meta.get("project_name") or "Proyecto"),
+                _sanitize_csv_cell(meta.get("cable_id") or f"TOMA-{idx:02d}"),
+                _sanitize_csv_cell(rep.get("verdict", "")),
+                _sanitize_csv_cell(spd),
+                _sanitize_csv_cell(tp),
+                _sanitize_csv_cell(meta.get("timestamp_utc", "")),
             ])
 
 
@@ -229,15 +307,18 @@ def write_labels_html(path: str, reports: list[dict[str, Any]]) -> None:
     cards: list[str] = []
     for idx, rep in enumerate(reports, start=1):
         meta = rep.get("metadata", {})
-        cable_id = html.escape(str(meta.get("cable_id") or f"TOMA-{idx:02d}"))
+        raw_cable_id = str(meta.get("cable_id") or f"TOMA-{idx:02d}")
+        cable_id = html.escape(raw_cable_id)
         proj = html.escape(str(meta.get("project_name") or "Proyecto"))
-        spd = rep.get("phy_link_diagnosis", {}).get("client", {}).get("link_info", {}).get("speed_mbps", "—")
+        spd = html.escape(
+            str(rep.get("phy_link_diagnosis", {}).get("client", {}).get("link_info", {}).get("speed_mbps", "—"))
+        )
         verdict = html.escape(str(rep.get("verdict", "")))
         cards.append(
             f"<div class='label'>"
             f"<div class='cid'>{cable_id}</div>"
             f"<div class='sub'>{proj} · {spd} Mbps · <b>{verdict}</b></div>"
-            f"<div class='bc'>{_code39_svg(cable_id, 22)}</div>"
+            f"<div class='bc'>{_code39_svg(raw_cable_id, 22)}</div>"
             f"</div>"
         )
     doc = (

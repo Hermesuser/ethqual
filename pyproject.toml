@@ -5,26 +5,28 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ethqual"
 version = "0.3.0"
-description = "Herramienta CLI de diagnóstico y cualificación de enlaces Ethernet punto a punto"
+description = "Herramienta CLI y GUI nativa de diagnóstico y cualificación de enlaces Ethernet punto a punto"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "ethqual Maintainers" }]
 requires-python = ">=3.10"
 dependencies = [
   "psutil>=5.9.0",
 ]
 
 [project.scripts]
-ethqual-server = "server:main"
-ethqual-client = "client:main"
+ethqual-server = "ethqual.cli.server:main"
+ethqual-client = "ethqual.cli.client:main"
 
 [project.gui-scripts]
-ethqual-gui = "gui:main"
+ethqual-gui = "ethqual.gui.app:main"
 
 [project.optional-dependencies]
-gui = ["PySide6>=6.6.0"]
+gui = ["PySide6>=6.6.0,<7"]
+dev = ["pytest>=8.0", "pyinstaller>=6.0,<7"]
 
-[tool.setuptools]
-packages = ["ethqual", "ethqual.core", "ethqual.gui"]
-py-modules = ["client", "server", "gui"]
+[tool.setuptools.packages.find]
+include = ["ethqual*"]
 
 [tool.setuptools.package-data]
 ethqual = ["assets/*"]

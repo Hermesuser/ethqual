@@ -1,7 +1,11 @@
+#ifndef AppVersion
+  #define AppVersion "0.3.0"
+#endif
+
 [Setup]
 AppId={{8D4F6A2E-1B3C-4E9A-9F21-7C8A9E5B2D10}
 AppName=ethqual
-AppVersion=0.2.0
+AppVersion={#AppVersion}
 AppPublisher=ethqual
 DefaultDirName={autopf}\ethqual
 DefaultGroupName=ethqual

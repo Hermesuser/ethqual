@@ -74,11 +74,17 @@ def generate_deterministic_block(seq_id: int, size: int) -> bytes:
 
 
 def count_bit_differences(expected: bytes, actual: bytes) -> int:
-    """Cuenta los bits distintos entre dos buffers usando XOR y bit_count()."""
+    """Cuenta los bits distintos entre dos buffers usando XOR por bloques de 64 KiB."""
     min_len = min(len(expected), len(actual))
-    diff_bits = (
-        int.from_bytes(expected[:min_len], "big")
-        ^ int.from_bytes(actual[:min_len], "big")
-    ).bit_count()
+    mv_exp = memoryview(expected)
+    mv_act = memoryview(actual)
+    diff_bits = 0
+    step = 65536
+    for offset in range(0, min_len, step):
+        end = min(offset + step, min_len)
+        diff_bits += (
+            int.from_bytes(mv_exp[offset:end], "big")
+            ^ int.from_bytes(mv_act[offset:end], "big")
+        ).bit_count()
     diff_bits += abs(len(expected) - len(actual)) * 8
     return diff_bits

@@ -47,6 +47,28 @@ class NicSnapshot:
         return asdict(self)
 
 
+_IFACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$")
+
+
+def is_safe_interface_name(iface: str | None) -> bool:
+    """Valida que el nombre de interfaz sea seguro para rutas sysfs y subprocesos."""
+    if not iface or not isinstance(iface, str):
+        return False
+    if ".." in iface or "/" in iface or "\\" in iface or iface.startswith("-"):
+        return False
+    return bool(_IFACE_NAME_RE.match(iface))
+
+
+def validate_ip_address(target_ip: str | None) -> str | None:
+    """Valida y normaliza una dirección IP (IPv4/IPv6); devuelve None si es inválida."""
+    if not target_ip or not isinstance(target_ip, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(target_ip.strip()))
+    except ValueError:
+        return None
+
+
 def no_window_kwargs() -> dict[str, Any]:
     """Evita ventanas de consola emergentes en Windows al ejecutar subprocesos desde la GUI."""
     if platform.system() == "Windows" and hasattr(subprocess, "CREATE_NO_WINDOW"):
@@ -102,10 +124,10 @@ def _read_linux_sysfs_errors(iface: str) -> dict[str, int | None]:
         "tx_aborted_errors",
     )
     results: dict[str, int | None] = {f: None for f in fields}
-    if platform.system() != "Linux":
+    if platform.system() != "Linux" or not is_safe_interface_name(iface):
         return results
 
-    base = Path(f"/sys/class/net/{iface}/statistics")
+    base = Path("/sys/class/net") / iface / "statistics"
     if not base.is_dir():
         return results
 
@@ -176,14 +198,26 @@ def compute_nic_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str
 
 def run_ping(target_ip: str, count: int = 4, timeout_ms: int = 1000) -> dict[str, Any]:
     """Ejecuta ping ICMP multiplataforma y extrae pérdida y latencia."""
+    safe_ip = validate_ip_address(target_ip)
+    if safe_ip is None:
+        return {
+            "reachable": False,
+            "packet_loss_pct": 100.0,
+            "rtt_min_ms": None,
+            "rtt_avg_ms": None,
+            "rtt_max_ms": None,
+            "error": f"Dirección IP inválida: {target_ip!r}",
+        }
+    count = max(1, int(count))
+    timeout_ms = max(100, int(timeout_ms))
     system = platform.system()
     if system == "Windows":
-        cmd = ["ping", "-n", str(count), "-w", str(timeout_ms), target_ip]
+        cmd = ["ping", "-n", str(count), "-w", str(timeout_ms), safe_ip]
     elif system == "Darwin":
-        cmd = ["ping", "-c", str(count), "-W", str(timeout_ms), target_ip]
+        cmd = ["ping", "-c", str(count), "-W", str(timeout_ms), safe_ip]
     else:
         timeout_sec = max(1, timeout_ms // 1000)
-        cmd = ["ping", "-c", str(count), "-W", str(timeout_sec), target_ip]
+        cmd = ["ping", "-c", str(count), "-W", str(timeout_sec), safe_ip]
 
     try:
         proc = subprocess.run(
@@ -225,7 +259,7 @@ def run_ping(target_ip: str, count: int = 4, timeout_ms: int = 1000) -> dict[str
         rtt_min, rtt_avg, rtt_max = map(float, unix_rtt.groups())
     else:
         win_vals = re.findall(
-            r"(?:Minimum|M[íi]nimo|Maximum|M[áa]ximo|Average|Media)\s*=\s*(\d+)\s*ms",
+            r"(?:Minimum|M[íi]nimo|Maximum|M[áa]ximo|Average|Media|Promedio)\s*=\s*(\d+)\s*ms",
             output,
             re.IGNORECASE,
         )
@@ -245,15 +279,19 @@ def run_ping(target_ip: str, count: int = 4, timeout_ms: int = 1000) -> dict[str
 
 def get_arp_mac(target_ip: str) -> str | None:
     """Consulta la tabla ARP/Neighbor del SO para obtener la MAC de `target_ip`."""
+    safe_ip = validate_ip_address(target_ip)
+    if safe_ip is None:
+        return None
     system = platform.system()
     commands: list[list[str]]
     if system == "Windows":
-        commands = [["arp", "-a", target_ip]]
+        commands = [["arp", "-a", safe_ip]]
     elif system == "Darwin":
-        commands = [["arp", "-n", target_ip]]
+        commands = [["arp", "-n", safe_ip]]
     else:
-        commands = [["ip", "neigh", "show", target_ip], ["arp", "-n", target_ip]]
+        commands = [["ip", "neigh", "show", safe_ip], ["arp", "-n", safe_ip]]
 
+    ip_re = re.compile(rf"(?<![\d.]){re.escape(safe_ip)}(?![\d.])")
     mac_re = re.compile(r"([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})")
     for cmd in commands:
         try:
@@ -268,7 +306,7 @@ def get_arp_mac(target_ip: str) -> str | None:
         except (OSError, subprocess.SubprocessError):
             continue
         for line in proc.stdout.splitlines():
-            if target_ip in line:
+            if ip_re.search(line):
                 match = mac_re.search(line)
                 if match:
                     return match.group(1).lower().replace("-", ":")
