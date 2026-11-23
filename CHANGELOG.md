@@ -2,6 +2,17 @@
 
 Todos los cambios relevantes de **ethqual** se documentan en este archivo.
 
+## [Sin publicar]
+### Corregido
+- **Seguridad y validación:** validación estricta de interfaces (`is_safe_interface_name`) e IPs (`validate_ip_address`), verificación de IP origen en canales efímeros TCP/UDP y `DISCOVERY_MAGIC` en `ServerBeacon`, límites exactos de IP en tabla ARP, escape HTML completo, Code-39 sobre `cable_id` crudo y neutralización de CSV Injection en reportes/etiquetas.
+- **Motor y concurrencia:** conservación de resultados `udp_jitter` ante `udp_sweep`, timeouts/deadlines acotados en receptor TCP y canal de control, cierre seguro de sockets efímeros y semáforos, deduplicación de `seq_id` UDP, agregación de razones/remediaciones por ronda en `run_soak_test`, y unificación de `evaluate_verdict` / `build_remediations`.
+- **GUI (PySide6):** corrección de `resizeEvent` (eliminada recarga de preferencias y duplicación de `QShortcut`), ciclo de vida y cierre seguro de los 5 `QThread` workers, guardia de hilo GUI en `_excepthook`, validación de formularios/confirmaciones y carga de `last_session.jsonl` tolerante a líneas corruptas.
+- **Empaquetado y CI:** propagación dinámica de versión desde `ethqual/__init__.py` a macOS `Info.plist`, Windows Inno Setup y Linux DEB; nuevo workflow `.github/workflows/ci.yml` en `push`/`pull_request` (Linux, macOS, Windows); eliminación de `py-modules` raíz en `pyproject.toml`.
+
+### Cambiado
+- **Modularización:** CLIs movidas a `ethqual/cli/{client,server}.py` (con wrappers raíz compatibles y precedencia `CLI > perfil > default`), protocolo Wiggle extraído a `ethqual/core/wiggle.py`, `write_markdown_summary` movido a `ethqual/core/reports.py`, y GUI dividida en `ethqual/gui/{app,styles,storage,widgets,workers}.py`.
+- **Pruebas y documentación:** suite ampliada de 14 a 32 pruebas unitarias y documentación (`README.md`, `GUIA_USO.md`, `AGENTS.md`) sincronizada con `v0.3.0`.
+
 ## [0.3.0] — 2026-11-18
 ### Mejorado
 - **Interfaz gráfica responsive:** `FlowLayout` adaptable, scroll vertical automático, 3 breakpoints de tarjetas KPI (1/2/4 columnas) desde `360×440`, búsqueda LAN asíncrona (`DiscoverWorker`), exclusión mutua de pruebas, auto-reset a `"Personalizado"` y persistencia de preferencias/geometría (`~/.ethqual/prefs.json`).
